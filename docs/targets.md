@@ -1,5 +1,7 @@
 # Architecture targets
 
+This page covers Java/Spring. For the file-based syntax used by Python, TypeScript, Go, Rust and other native adapters, see [native architecture targets](polyglot.md). Both use the same conformance model; only the Java adapter supplies attributed compiler facts and trusted runtime integration.
+
 For executable orchestration that generates a Spring service, see the [compiled workflow language](workflows.md). Its syntax and guarantees are separate from authored targets and generated implementation views.
 
 An architecture target is an independently authored contract for a feature. It defines the public API, permitted resource effects, allowed dependency boundaries, and policies that the implementation must satisfy. Vitrifi compares it with facts obtained from Java source analysis, then checks runtime obligations against instrumented scenarios.

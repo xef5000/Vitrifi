@@ -1,8 +1,12 @@
 # Compiler architecture
 
-Vitrifi 0.3 adds an implementation-derived pipeline: `javac` attribution and supported Spring wiring → source facts → transitive effects and independent policies → generated feature files. Explicit Spring/JDBC scenario runs supply separate runtime evidence. See the [Java/Spring guide](java-spring.md) for that workflow and its supported scope. The description below documents the original authored-language pipeline, which remains available for compatibility.
+Vitrifi has a Java implementation-derived pipeline: `javac` attribution and supported Spring wiring → source facts → transitive effects and independent policies → generated feature files. Explicit Spring/JDBC scenario runs supply separate runtime evidence. See the [Java/Spring guide](java-spring.md) for that workflow and its supported scope. The description below documents the original authored-language pipeline, which remains available for compatibility.
 
 The [target workflow](targets.md) adds a separate branch: `.target.vitrifi` → target parser/lint → conformance against `DerivedProgram`. Java exports a public-class inventory and table mappings independently of feature markers. Conformance compares native signatures, closed public-entry coverage, allowed transitive effects, and source call-target boundaries. Verification additionally pins the selected targets' hashes and requires evidence for their entries and policies. This compares typed facts and constraints, rather than requiring target and generated text to match.
+
+[Native targets](polyglot.md) use the same derived graph with a different evidence source. A target selects paths; syntax adapters enumerate callable definitions, link unique local candidates, and collect [candidate effects](effects.md) without reading permissions as observations. Unlike Java attribution these relationships are provisional. A trace checks reported observations separately; it cannot upgrade the verification record.
+
+The [workspace index](map-and-contract.md) joins authored modules, targets, workflows, decisions and local evidence for CLI, HTML and [editor clients](protocols.md). These views do not execute declared commands. [Impact](impact.md) reverses the declared call graph to select relevant checks. [Pins](trust.md) protect review of input changes independently of the generated model.
 
 For an introduction to the language itself, start with [Reading and writing Vitrifi](reading-vitrifi.md) and the [syntax reference](language.md). This document describes how the compiler implements those concepts.
 
@@ -39,7 +43,7 @@ The first effect rule is consistency along declared calls. A caller's declared e
 
 ## Explicit language-neutral bindings
 
-An operation binds to one symbol in a host file. Tree-sitter adapters for Python, Ruby, JavaScript, TypeScript, and Java extract definitions, signatures, imports, and syntactic call expressions. The compiler can report missing definitions and invalid source rather than accepting stale names silently.
+An operation binds to one symbol in a host file. [Tree-sitter adapters for twelve languages](native-languages.md) extract definitions, signatures, imports, and syntactic call expressions. The compiler can report missing definitions and invalid source rather than accepting stale names silently.
 
 The adapter interface is language-neutral. A future compiler- or language-server-backed adapter could provide richer types and resolved targets without changing feature authoring. The initial syntax adapters cannot fully resolve dynamic dispatch, custom import paths, reflection, generated code, or framework-specific wiring.
 

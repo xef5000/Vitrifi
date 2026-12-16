@@ -1,0 +1,10 @@
+{
+  "id": "checkout.read-only",
+  "title": "Keep order previews read-only",
+  "status": "accepted",
+  "feature": "Checkout",
+  "paths": ["Checkout.target.vitrifi", "checkout.py", "store.py"],
+  "context": "The browser retries previews and customers can refresh the page.",
+  "decision": "Read orders during preview; defer writes to an explicit submission.",
+  "consequences": "Submission must revalidate the order before writing."
+}

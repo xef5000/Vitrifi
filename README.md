@@ -2,7 +2,7 @@
 
 **Architecture targets checked against code, with generated views for review.**
 
-Vitrifi 0.3 generates feature-local `.vitrifi` files from Java source and supported Spring wiring. Small annotations declare feature identity, resource names, and policies; the compiler derives signatures, dependencies, and recognized SQL effects. Reviewers can inspect the architectural consequences in the same PR as the implementation change.
+The Java adapter generates feature-local `.vitrifi` files from Java source and supported Spring wiring. Small annotations declare feature identity, resource names, and policies; the compiler derives signatures, dependencies, and recognized SQL effects. Reviewers can inspect the architectural consequences in the same PR as the implementation change.
 
 The Rust core combines a `javac` analysis adapter with explicit Spring/JDBC runtime verification. Unknown dependencies remain visible and prevent a complete check. Generated facts cannot grant themselves permission to violate an authored policy.
 
@@ -11,6 +11,27 @@ Feature-local `.target.vitrifi` files now express independent design constraints
 The compiled workflow pilot adds executable `.workflow.vitrifi` files: typed calls, branches and rejection paths generate a Spring service, while native Java actions are checked against declared effect bounds. Start with [compiled workflows](docs/workflows.md) and the [workflow checkout example](examples/workflow-checkout). Restricted workflow refactors can now carry [algebraic proof certificates](docs/proof-certificates.md), replayed by a separate checker with pinned Git, native-source and dependency inputs.
 
 Open the [interactive explainer](site/index.html) in a browser for before/after examples, a guide to generated syntax, and the boundaries of each check. It is a small static site that works directly from disk; see [site/README.md](site/README.md).
+
+## Start with a change
+
+Vitrifi 0.4 keeps contracts next to the code. Try this read-only walkthrough with Rust installed; no JVM, account or model is needed:
+
+```sh
+cargo build --locked
+export PATH="$PWD/target/debug:$PATH"
+vitrifi map --root examples/checkout
+vitrifi contract domain/discounts.py --root examples/checkout
+vitrifi impact storage/repository.py --root examples/checkout
+vitrifi check --root examples/polyglot
+vitrifi report --root examples/checkout > checkout-review.html
+```
+
+`impact` traces a persistence edit back to callers, their requirements and the checks those claims depend on. `assurance` distinguishes missing, stale and failed observations from passing checks. Neither a declaration nor a generated view proves runtime behavior.
+
+- **Adopt:** [scan, draft, setup and agent skills](docs/onboarding.md), [12 syntax adapters](docs/native-languages.md), [native target walkthrough](docs/polyglot.md).
+- **Before editing:** [map and contract](docs/map-and-contract.md), [impact](docs/impact.md), [decision rationale](docs/decisions.md), [candidate effects](docs/effects.md).
+- **Review:** [diff, history and pinning](docs/trust.md), [CI and SARIF](docs/ci.md), [interactive local reports](docs/workbench.md).
+- **Integrate:** [MCP and LSP](docs/protocols.md), [observational traces](docs/trace.md). Run `vitrifi doc` for offline guides.
 
 ## Java/Spring: design, conform, generate, verify
 
@@ -38,7 +59,7 @@ Start with the [Java/Spring guide](docs/java-spring.md) for annotations, generat
 
 ## Earlier authored architecture language
 
-The v0.2 authored language remains available with Python, Ruby, JavaScript, TypeScript, and Java syntax adapters. Its checks validate declared relationships, binding existence, and resolved import boundaries. It does not provide the implementation agreement of the new Java/Spring workflow. Generation and runtime instrumentation for the other languages are future adapters.
+The authored language remains available across the [native syntax adapters](docs/native-languages.md). Its checks validate declared relationships, binding existence, and resolved import boundaries. It does not provide the implementation agreement of the new Java/Spring workflow. Native targets support static generation. Trusted runtime instrumentation remains Java-specific.
 
 ## Learn to read Vitrifi
 
@@ -94,7 +115,7 @@ cargo run -- inspect examples/checkout/discounts.vitrifi
 cargo run -- verify --root examples/checkout
 ```
 
-The built command is `target/debug/vitrifi`; `cargo build --release` produces `target/release/vitrifi`. The tool itself does not require a Python interpreter. The checkout example's explicit behavioral check invokes Python because its runnable domain implementation is Python.
+The built command is `target/debug/vitrifi`; `cargo build --release` produces `target/release/vitrifi`. The tool itself does not require a Python interpreter. The checkout example's explicit behavioral check invokes Python 3.10+ because its runnable domain implementation is Python.
 
 To check a single feature and its imported feature modules:
 
@@ -127,7 +148,7 @@ cargo run -- check --root examples/checkout --json
 cargo run -- compile --root examples/checkout --out /tmp/checkout.vitrifi.json
 ```
 
-JSON here is compiler output, not the authored language or source of truth. A future editor or graph view can consume that model without becoming necessary to review the feature.
+JSON here is compiler output, not the authored language or source of truth. Use `vitrifi report` for an offline architecture view; the authored feature remains independently reviewable.
 
 ## What the earlier authored workflow checks
 

@@ -117,6 +117,8 @@ pub struct Module {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostSymbol {
+    #[serde(default)]
+    pub callable: bool,
     pub name: String,
     pub signature: String,
     pub line: usize,

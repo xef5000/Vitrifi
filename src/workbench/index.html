@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Vitrifi · Architecture workbench</title>
+<style>/* styles */</style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="brand">VITRIFI / WORKSPACE SNAPSHOT</p>
+    <h1>Architecture workbench</h1>
+    <p id="overview"></p>
+    <p>Static analysis is not runtime proof. Review unknowns, evidence and limitations before drawing conclusions.</p>
+  </header>
+  <section id="explorer" aria-label="Explore workspace" hidden>
+    <div class="controls">
+      <label>Search all fields<input type="search" id="search" placeholder="Feature, operation, file or diagnostic"></label>
+      <label>Show<select id="category"><option value="">All sections</option></select></label>
+      <button id="reset">Reset</button>
+    </div>
+    <p id="count" role="status"></p>
+    <div id="results"></div>
+  </section>
+  <noscript>Enable JavaScript for filtering, or expand the full snapshot below.</noscript>
+  <details><summary>Full workspace snapshot (JSON)</summary><pre id="data"><!-- snapshot --></pre></details>
+</main>
+<script>/* logic */</script>
+</body>
+</html>

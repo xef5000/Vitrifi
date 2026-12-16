@@ -688,10 +688,10 @@ pub fn render(
             parameters.join(", "),
             native(&source.returns)
         ));
-        if !matches!(
-            source.language.as_str(),
-            "java" | "python" | "ruby" | "javascript" | "typescript"
-        ) {
+        if !crate::host::LANGUAGES
+            .iter()
+            .any(|(language, _)| *language == source.language)
+        {
             return Err(format!("Unsupported binding language {}", source.language));
         }
         lines.push(format!(
@@ -708,16 +708,22 @@ pub fn render(
         }
         let mut effects = Vec::new();
         for effect in &operation.effective_effects {
-            if matches!(
-                effect.action.as_str(),
-                "read" | "write" | "network" | "emit"
-            ) {
-                effects.push(format!("{} {}", effect.action, resources[&effect.resource]));
-            } else {
-                lines.push(format!(
-                    "    // Effect action outside this view's grammar: {}",
-                    canonical(effect)
-                ));
+            let action = match effect.action.as_str() {
+                "read" | "db.read" | "fs.read" => "read",
+                "write" | "db.write" | "fs.write" => "write",
+                "network" | "http.request" => "network",
+                "emit" | "message.publish" => "emit",
+                _ => {
+                    lines.push(format!(
+                        "    // Effect action outside this view's grammar: {}",
+                        canonical(effect)
+                    ));
+                    continue;
+                }
+            };
+            let item = format!("{action} {}", resources[&effect.resource]);
+            if !effects.contains(&item) {
+                effects.push(item);
             }
         }
         lines.push(format!("    effects [{}];", effects.join(", ")));

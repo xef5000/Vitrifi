@@ -1,0 +1,10 @@
+target feature Pricing {
+  purpose "Calculate an order total without I/O";
+  cover typescript "pricing.ts";
+  boundary PricingApi typescript ["pricing.ts"];
+  operation total(quantity: "number", unitPrice: "number") -> "number" {
+    bind typescript "pricing.ts::total";
+    dependencies [];
+    effects [];
+  }
+}

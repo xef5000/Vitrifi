@@ -376,6 +376,7 @@ pub fn compile(root: &Path, entry: Option<&Path>) -> Result<Program, String> {
                     p.ends_with(".vitrifi")
                         && !p.ends_with(".target.vitrifi")
                         && !p.ends_with(".workflow.vitrifi")
+                        && !p.ends_with(".decision.vitrifi")
                 })
                 .cloned(),
         );
@@ -695,7 +696,12 @@ pub fn compile(root: &Path, entry: Option<&Path>) -> Result<Program, String> {
             }
         }
     }
-    let resolver = host::ImportResolver::new(&inventory);
+    let mut resolver = host::ImportResolver::new(&inventory);
+    if host_files.iter().any(|file| file.language == "go") && paths.iter().any(|p| p == "go.mod") {
+        let manifest = read_inside(&root, "go.mod")?;
+        inputs.insert("go.mod".into(), hash_bytes(manifest.as_bytes()));
+        resolver.set_go_module(&manifest);
+    }
     let mut assignments: HashMap<String, Option<usize>> = HashMap::new();
     for file in &inventory {
         let groups: Vec<_> = boundaries

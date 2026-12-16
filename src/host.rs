@@ -5,20 +5,29 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
 
+pub const LANGUAGES: &[(&str, &[&str])] = &[
+    ("python", &["py"]),
+    ("ruby", &["rb"]),
+    ("javascript", &["js", "jsx", "mjs", "cjs"]),
+    ("typescript", &["ts", "tsx"]),
+    ("java", &["java"]),
+    ("go", &["go"]),
+    ("rust", &["rs"]),
+    ("c", &["c", "h"]),
+    ("cpp", &["cpp", "cc", "cxx", "hpp", "hh", "hxx"]),
+    ("csharp", &["cs"]),
+    ("kotlin", &["kt", "kts"]),
+    ("php", &["php"]),
+];
+
 pub fn language_for(path: &str) -> Option<&'static str> {
-    match Path::new(path)
-        .extension()?
-        .to_str()?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "py" => Some("python"),
-        "rb" => Some("ruby"),
-        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
-        "ts" | "tsx" => Some("typescript"),
-        "java" => Some("java"),
-        _ => None,
-    }
+    let ext = Path::new(path).extension()?.to_str()?;
+    LANGUAGES.iter().find_map(|&(language, extensions)| {
+        extensions
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+            .then_some(language)
+    })
 }
 
 fn language(name: &str, tsx: bool) -> Language {
@@ -29,6 +38,13 @@ fn language(name: &str, tsx: bool) -> Language {
         "typescript" if tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "java" => tree_sitter_java::LANGUAGE.into(),
+        "go" => tree_sitter_go::LANGUAGE.into(),
+        "rust" => tree_sitter_rust::LANGUAGE.into(),
+        "c" => tree_sitter_c::LANGUAGE.into(),
+        "cpp" => tree_sitter_cpp::LANGUAGE.into(),
+        "csharp" => tree_sitter_c_sharp::LANGUAGE.into(),
+        "kotlin" => tree_sitter_kotlin_ng::LANGUAGE.into(),
+        "php" => tree_sitter_php::LANGUAGE_PHP.into(),
         _ => unreachable!(),
     }
 }
@@ -101,6 +117,14 @@ fn literal(node: Option<Node>, source: &str) -> Option<String> {
     }
 }
 
+fn type_name(node: Node, source: &str) -> String {
+    nodes(node)
+        .into_iter()
+        .find(|n| n.kind() == "type_identifier")
+        .map(|n| text(n, source).to_owned())
+        .unwrap_or_default()
+}
+
 fn declaration(node: Node, lang: &str, source: &str) -> Option<(String, usize, usize)> {
     let mut name = field(node, "name", source).to_owned();
     let mut start = node.start_byte();
@@ -151,6 +175,66 @@ fn declaration(node: Node, lang: &str, source: &str) -> Option<(String, usize, u
             }
             _ => false,
         },
+        "go" => match node.kind() {
+            "method_declaration" => {
+                let receiver = type_name(node.child_by_field_name("receiver")?, source);
+                if !receiver.is_empty() {
+                    name = format!("{receiver}.{name}");
+                }
+                true
+            }
+            "function_declaration" | "type_spec" | "type_alias" => true,
+            _ => false,
+        },
+        "rust" => matches!(
+            node.kind(),
+            "function_item"
+                | "function_signature_item"
+                | "struct_item"
+                | "enum_item"
+                | "trait_item"
+                | "type_item"
+                | "union_item"
+                | "mod_item"
+        ),
+        "c" | "cpp" => match node.kind() {
+            "function_definition" => {
+                let mut declarator = node.child_by_field_name("declarator")?;
+                while let Some(child) = declarator.child_by_field_name("declarator") {
+                    declarator = child;
+                }
+                name = text(declarator, source).replace("::", ".");
+                true
+            }
+            "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
+                node.child_by_field_name("body").is_some()
+            }
+            _ => false,
+        },
+        "csharp" => matches!(
+            node.kind(),
+            "class_declaration"
+                | "struct_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+                | "method_declaration"
+                | "constructor_declaration"
+                | "local_function_statement"
+        ),
+        "kotlin" => matches!(
+            node.kind(),
+            "class_declaration" | "object_declaration" | "function_declaration"
+        ),
+        "php" => matches!(
+            node.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "enum_declaration"
+                | "function_definition"
+                | "method_declaration"
+        ),
         "java" => matches!(
             node.kind(),
             "class_declaration"
@@ -184,7 +268,26 @@ fn call(node: Node, lang: &str, source: &str) -> Option<String> {
                 field(node, "method", source)
             )
         }
-        ("javascript" | "typescript", "call_expression") => {
+        ("kotlin", "call_expression") => text(node.named_child(0)?, source).to_owned(),
+        (
+            "php",
+            "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression",
+        ) => {
+            let (receiver, separator) = match node.kind() {
+                "scoped_call_expression" => ("scope", "::"),
+                "nullsafe_member_call_expression" => ("object", "?->"),
+                _ => ("object", "->"),
+            };
+            format!(
+                "{}{}{}",
+                field(node, receiver, source),
+                separator,
+                field(node, "name", source)
+            )
+        }
+        ("php", "function_call_expression")
+        | ("csharp", "invocation_expression")
+        | ("javascript" | "typescript" | "go" | "rust" | "c" | "cpp", "call_expression") => {
             field(node, "function", source).to_owned()
         }
         ("javascript" | "typescript", "new_expression") => {
@@ -207,6 +310,49 @@ fn call(node: Node, lang: &str, source: &str) -> Option<String> {
     } else {
         Some(name.split_whitespace().collect::<Vec<_>>().join(" "))
     }
+}
+
+fn rust_uses(argument: Node, source: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut stack = vec![(argument, String::new())];
+    while let Some((item, prefix)) = stack.pop() {
+        match item.kind() {
+            "scoped_use_list" => {
+                if let Some(list) = item.child_by_field_name("list") {
+                    stack.push((list, format!("{prefix}{}::", field(item, "path", source))));
+                }
+            }
+            "use_list" => {
+                for child in named(item).into_iter().rev() {
+                    stack.push((child, prefix.clone()));
+                }
+            }
+            "use_as_clause" => {
+                if let Some(path) = item.child_by_field_name("path") {
+                    stack.push((path, prefix));
+                }
+            }
+            "self" if !prefix.is_empty() => result.push(prefix.trim_end_matches("::").to_owned()),
+            "identifier" | "scoped_identifier" | "use_wildcard" | "crate" | "self" | "super" => {
+                result.push(format!("{prefix}{}", text(item, source)))
+            }
+            _ => (),
+        }
+    }
+    result
+}
+
+fn php_literal(mut node: Node, source: &str) -> Option<String> {
+    while node.kind() == "parenthesized_expression" {
+        node = node.named_child(0)?;
+    }
+    if !matches!(node.kind(), "string" | "encapsed_string")
+        || named(node).iter().any(|n| n.kind() != "string_content")
+    {
+        return None;
+    }
+    let value = text(node, source);
+    value.get(1..value.len().checked_sub(1)?).map(str::to_owned)
 }
 
 fn imports(root: Node, lang: &str, source: &str) -> Vec<HostImport> {
@@ -291,6 +437,106 @@ fn imports(root: Node, lang: &str, source: &str) -> Vec<HostImport> {
                     if let Some(module) = literal(arg, source) {
                         push(module, method, Vec::new());
                     }
+                }
+            }
+            ("go", "import_spec") => {
+                let path = field(node, "path", source);
+                if !path.contains('\\') {
+                    push(
+                        path.trim_matches(['"', '`']).to_owned(),
+                        "import",
+                        Vec::new(),
+                    );
+                }
+            }
+            ("rust", "mod_item") if node.child_by_field_name("body").is_none() => {
+                push(field(node, "name", source).to_owned(), "mod", Vec::new());
+            }
+            ("rust", "use_declaration") => {
+                if let Some(arg) = node.child_by_field_name("argument") {
+                    for path in rust_uses(arg, source) {
+                        push(path, "use", Vec::new());
+                    }
+                }
+            }
+            ("c" | "cpp", "preproc_include") => {
+                if let Some(path) = node.child_by_field_name("path") {
+                    if path.kind() == "system_lib_string" {
+                        push(
+                            text(path, source).trim_matches(['<', '>']).to_owned(),
+                            "system_include",
+                            Vec::new(),
+                        );
+                    } else if let Some(module) = literal(Some(path), source) {
+                        push(module, "include", Vec::new());
+                    }
+                }
+            }
+            ("csharp", "using_directive") => {
+                if let Some(path) = named(node).into_iter().rev().find(|n| {
+                    matches!(
+                        n.kind(),
+                        "identifier" | "qualified_name" | "alias_qualified_name"
+                    )
+                }) {
+                    push(
+                        text(path, source).trim_start_matches("global::").to_owned(),
+                        "using",
+                        Vec::new(),
+                    );
+                }
+            }
+            ("kotlin", "import") => {
+                if let Some(path) = named(node)
+                    .into_iter()
+                    .find(|n| n.kind() == "qualified_identifier")
+                {
+                    let mut module = text(path, source).to_owned();
+                    if (0..node.child_count())
+                        .any(|i| node.child(i).is_some_and(|n| n.kind() == "*"))
+                    {
+                        module.push_str(".*");
+                    }
+                    push(module, "import", Vec::new());
+                }
+            }
+            ("php", "namespace_use_declaration") => {
+                let prefix = named(node)
+                    .into_iter()
+                    .find(|n| n.kind() == "namespace_name")
+                    .map(|n| format!("{}\\", text(n, source)))
+                    .unwrap_or_default();
+                for clause in nodes(node)
+                    .into_iter()
+                    .filter(|n| n.kind() == "namespace_use_clause")
+                {
+                    if let Some(path) = named(clause)
+                        .into_iter()
+                        .find(|n| matches!(n.kind(), "qualified_name" | "name" | "relative_name"))
+                    {
+                        push(
+                            format!("{prefix}{}", text(path, source))
+                                .trim_start_matches('\\')
+                                .to_owned(),
+                            "use",
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            (
+                "php",
+                "include_expression"
+                | "include_once_expression"
+                | "require_expression"
+                | "require_once_expression",
+            ) => {
+                if let Some(path) = node.named_child(0).and_then(|arg| php_literal(arg, source)) {
+                    push(
+                        path,
+                        node.kind().trim_end_matches("_expression"),
+                        Vec::new(),
+                    );
                 }
             }
             ("java", "import_declaration") => {
@@ -389,7 +635,21 @@ pub fn analyze(path: &str, source: &str) -> HostFile {
         }
     }
     result.imports = imports(root, lang, source);
-    if lang == "java" {
+    if matches!(lang, "go" | "kotlin" | "csharp" | "php") {
+        let mut packages = named(root)
+            .into_iter()
+            .filter_map(|node| match node.kind() {
+                "package_clause" | "package_header" => node.named_child(0).map(|n| text(n, source)),
+                "namespace_declaration"
+                | "file_scoped_namespace_declaration"
+                | "namespace_definition" => Some(field(node, "name", source)),
+                _ => None,
+            });
+        let first = packages.next();
+        if packages.next().is_none() {
+            result.package = first.map(str::to_owned);
+        }
+    } else if lang == "java" {
         result.package = named(root)
             .into_iter()
             .find(|n| n.kind() == "package_declaration")
@@ -402,7 +662,19 @@ pub fn analyze(path: &str, source: &str) -> HostFile {
     }
     let mut stack = vec![(root, Vec::<String>::new(), None::<usize>)];
     while let Some((node, mut scope, mut owner)) = stack.pop() {
-        if lang == "typescript" && matches!(node.kind(), "internal_module" | "module") {
+        if lang == "rust" && node.kind() == "impl_item" {
+            if let Some(ty) = node.child_by_field_name("type") {
+                let owner_type = type_name(ty, source);
+                if !owner_type.is_empty() {
+                    scope.push(owner_type);
+                }
+            }
+        } else if lang == "cpp" && node.kind() == "namespace_definition" {
+            let name = field(node, "name", source);
+            if !name.is_empty() {
+                scope.push(name.replace("::", "."));
+            }
+        } else if lang == "typescript" && matches!(node.kind(), "internal_module" | "module") {
             let name = field(node, "name", source);
             if !name.is_empty() {
                 scope.push(name.trim_matches(['\'', '"']).to_owned());
@@ -432,6 +704,18 @@ pub fn analyze(path: &str, source: &str) -> HostFile {
             scope.push(name);
             let end = node
                 .child_by_field_name("body")
+                .or_else(|| {
+                    (lang == "kotlin")
+                        .then(|| {
+                            named(node).into_iter().find(|n| {
+                                matches!(
+                                    n.kind(),
+                                    "function_body" | "class_body" | "enum_class_body"
+                                )
+                            })
+                        })
+                        .flatten()
+                })
                 .map(|n| n.start_byte())
                 .unwrap_or(node.end_byte());
             let signature = source
@@ -444,6 +728,28 @@ pub fn analyze(path: &str, source: &str) -> HostFile {
                 .to_owned();
             owner = Some(result.symbols.len());
             result.symbols.push(HostSymbol {
+                callable: matches!(
+                    node.kind(),
+                    "function_definition"
+                        | "method"
+                        | "singleton_method"
+                        | "function_declaration"
+                        | "generator_function_declaration"
+                        | "method_definition"
+                        | "method_signature"
+                        | "abstract_method_signature"
+                        | "function_signature"
+                        | "arrow_function"
+                        | "function_expression"
+                        | "generator_function"
+                        | "method_declaration"
+                        | "function_item"
+                        | "function_signature_item"
+                        | "constructor_declaration"
+                        | "local_function_statement"
+                        | "compact_constructor_declaration"
+                        | "annotation_type_element_declaration"
+                ),
                 name: scope.join("."),
                 signature,
                 line,
@@ -499,50 +805,110 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
 }
 
+fn path_group(language: &str) -> &str {
+    match language {
+        "javascript" | "typescript" => "ecmascript",
+        "c" | "cpp" => "c-family",
+        _ => language,
+    }
+}
+
+fn rust_target(file: &HostFile, import: &HostImport, known: &HashSet<String>) -> Option<String> {
+    let folder = parent(&file.path);
+    let mut base = match file.path.rsplit('/').next()? {
+        "lib.rs" | "main.rs" | "mod.rs" => folder.to_owned(),
+        _ => file.path.strip_suffix(".rs")?.to_owned(),
+    };
+    let mut parts = import.module.split("::").peekable();
+    if import.kind != "mod" {
+        match parts.next()? {
+            "crate" => {
+                base = folder.to_owned();
+                while !known.contains(&format!("{base}/lib.rs"))
+                    && !known.contains(&format!("{base}/main.rs"))
+                    && !base.is_empty()
+                {
+                    base = parent(&base).to_owned();
+                }
+                if base.is_empty() && !known.contains("lib.rs") && !known.contains("main.rs") {
+                    return None;
+                }
+            }
+            "self" => (),
+            "super" => {
+                base = join(&base, "..")?;
+                while parts.next_if_eq(&"super").is_some() {
+                    base = join(&base, "..")?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut target = None;
+    for part in parts {
+        base = join(&base, part)?;
+        let file_path = format!("{base}.rs");
+        let mod_path = format!("{base}/mod.rs");
+        match (known.contains(&file_path), known.contains(&mod_path)) {
+            (true, true) => return None,
+            (true, false) => target = Some(file_path),
+            (false, true) => target = Some(mod_path),
+            _ => (),
+        }
+    }
+    target
+}
+
 /// Construct once per host-file inventory. No repeated full repository scan per import.
 pub struct ImportResolver {
     paths: HashMap<String, HashSet<String>>,
-    java_types: HashMap<String, BTreeSet<String>>,
-    java_packages: HashMap<String, BTreeSet<String>>,
+    go_module: Option<String>,
+    go_dirs: HashMap<String, BTreeSet<String>>,
+    named_symbols: HashMap<String, BTreeSet<String>>,
+    packages: HashMap<String, BTreeSet<String>>,
 }
 
 impl ImportResolver {
     pub fn new(files: &[HostFile]) -> Self {
         let mut result = Self {
             paths: HashMap::new(),
-            java_types: HashMap::new(),
-            java_packages: HashMap::new(),
+            go_module: None,
+            go_dirs: HashMap::new(),
+            named_symbols: HashMap::new(),
+            packages: HashMap::new(),
         };
         for file in files {
-            let key = if matches!(file.language.as_str(), "javascript" | "typescript") {
-                "ecmascript"
-            } else {
-                &file.language
-            };
+            let key = path_group(&file.language);
             result
                 .paths
                 .entry(key.to_owned())
                 .or_default()
                 .insert(file.path.clone());
-            if file.language == "java" {
-                let package = file.package.as_deref().unwrap_or("");
+            if file.language == "go" && !file.path.ends_with("_test.go") {
                 result
-                    .java_packages
-                    .entry(package.to_owned())
+                    .go_dirs
+                    .entry(parent(&file.path).to_owned())
                     .or_default()
                     .insert(file.path.clone());
-                for symbol in file
-                    .symbols
-                    .iter()
-                    .filter(|s| !s.name.contains('.') && !s.name.contains('~'))
-                {
+            }
+            if matches!(file.language.as_str(), "java" | "kotlin" | "csharp" | "php") {
+                let lang = &file.language;
+                let package = file.package.as_deref().unwrap_or("");
+                result
+                    .packages
+                    .entry(format!("{lang}:{package}"))
+                    .or_default()
+                    .insert(file.path.clone());
+                for symbol in file.symbols.iter().filter(|s| !s.name.contains('.')) {
+                    let symbol = symbol.name.split('~').next().unwrap();
+                    let separator = if lang == "php" { "\\" } else { "." };
                     let name = if package.is_empty() {
-                        symbol.name.clone()
+                        format!("{lang}:{symbol}")
                     } else {
-                        format!("{package}.{}", symbol.name)
+                        format!("{lang}:{package}{separator}{symbol}")
                     };
                     result
-                        .java_types
+                        .named_symbols
                         .entry(name)
                         .or_default()
                         .insert(file.path.clone());
@@ -552,13 +918,19 @@ impl ImportResolver {
         result
     }
 
+    pub fn set_go_module(&mut self, manifest: &str) {
+        self.go_module = manifest.lines().find_map(|line| {
+            let mut tokens = line.split_whitespace();
+            if tokens.next()? != "module" {
+                return None;
+            }
+            Some(tokens.next()?.trim_matches(['"', '`']).to_owned())
+        });
+    }
+
     pub fn resolve(&self, file: &HostFile, imp: &HostImport) -> Vec<String> {
         let lang = file.language.as_str();
-        let key = if matches!(lang, "javascript" | "typescript") {
-            "ecmascript"
-        } else {
-            lang
-        };
+        let key = path_group(lang);
         let Some(known) = self.paths.get(key) else {
             return Vec::new();
         };
@@ -691,15 +1063,45 @@ impl ImportResolver {
                     Vec::new()
                 }
             }
-            "java" => {
+            "go" => {
+                let directory = match &self.go_module {
+                    Some(prefix) if module == prefix => "",
+                    Some(prefix) => match module
+                        .strip_prefix(prefix)
+                        .and_then(|suffix| suffix.strip_prefix('/'))
+                    {
+                        Some(dir) => dir,
+                        None => return Vec::new(),
+                    },
+                    None => module,
+                };
+                self.go_dirs
+                    .get(directory)
+                    .map(|paths| paths.iter().cloned().collect())
+                    .unwrap_or_default()
+            }
+            "rust" => rust_target(file, imp, known).into_iter().collect(),
+            "c" | "cpp" | "php" if imp.kind != "use" => {
+                if imp.kind == "system_include" || module.starts_with('/') {
+                    return Vec::new();
+                }
+                join(parent, module)
+                    .filter(|path| known.contains(path))
+                    .into_iter()
+                    .collect()
+            }
+            "java" | "kotlin" | "csharp" | "php" => {
                 let mut target = module.strip_suffix(".*").unwrap_or(module);
                 loop {
-                    if let Some(paths) = self.java_types.get(target) {
+                    if let Some(paths) = self.named_symbols.get(&format!("{lang}:{target}")) {
                         return if paths.len() == 1 {
                             paths.iter().cloned().collect()
                         } else {
                             Vec::new()
                         };
+                    }
+                    if matches!(lang, "php" | "csharp") {
+                        break;
                     }
                     if let Some((head, _)) = target.rsplit_once('.') {
                         target = head;
@@ -707,10 +1109,13 @@ impl ImportResolver {
                         break;
                     }
                 }
-                if let Some(package) = module.strip_suffix(".*") {
+                if let Some(package) = module
+                    .strip_suffix(".*")
+                    .or_else(|| (lang == "csharp").then_some(module))
+                {
                     return self
-                        .java_packages
-                        .get(package)
+                        .packages
+                        .get(&format!("{lang}:{package}"))
                         .map(|p| p.iter().cloned().collect())
                         .unwrap_or_default();
                 }
@@ -789,7 +1194,7 @@ mod tests {
         assert!(symbol(&tsx, "View").signature.contains("props:"));
     }
     #[test]
-    fn java_packages_static_imports_and_stable_overloads() {
+    fn packages_static_imports_and_stable_overloads() {
         let source = "package checkout; import static store.DB.save; class Cart { int total(int n) { return save(n); } int total(String n) { return 0; } }";
         let a = parsed("Cart.java", source);
         let b = parsed("Cart.java", &format!("\n{source}"));
@@ -813,6 +1218,13 @@ mod tests {
             ("x.js", "function {"),
             ("x.ts", "function {"),
             ("X.java", "class {"),
+            ("x.go", "package app\nfunc f( {"),
+            ("x.rs", "fn f( {"),
+            ("x.c", "int f( {"),
+            ("x.cpp", "class X {"),
+            ("X.cs", "class X {"),
+            ("X.kt", "fun f( {"),
+            ("x.php", "<?php function f( {"),
         ] {
             let file = analyze(path, source);
             assert!(!file.diagnostics.is_empty(), "{path}");
