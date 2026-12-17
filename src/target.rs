@@ -1,16 +1,17 @@
-//! Independently authored Java architecture targets and pure conformance checks.
+//! Independently authored architecture targets and pure conformance checks.
 //! Parsing never reads implementation files. Conformance never runs host code.
 use crate::{
     derived::{DerivedOperation, DerivedProgram, PolicyStatus},
     derived_model::{ResourceEffect, SourcePolicy},
     model::{Diagnostic, Location},
 };
-use globset::{Glob, GlobMatcher};
+use globset::{Glob, GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetFeature {
+    pub language: String,
     pub path: String,
     pub name: String,
     pub purpose: String,
@@ -23,9 +24,15 @@ pub struct TargetFeature {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetResource {
+    #[serde(default = "table_kind")]
+    pub kind: String,
     pub name: String,
     pub table: String,
     pub location: Location,
+}
+
+fn table_kind() -> String {
+    "table".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +232,7 @@ pub(crate) fn tokenize(path: &str, source: &str) -> Result<Vec<Token>, Diagnosti
 }
 
 struct Parser {
+    language: Option<String>,
     tokens: Vec<Token>,
     cursor: usize,
 }
@@ -274,6 +282,17 @@ impl Parser {
                 &token.at,
             )),
         }
+    }
+    fn language(&mut self) -> Result<(), Diagnostic> {
+        let name = self.word()?;
+        if !crate::host::LANGUAGES.iter().any(|(lang, _)| *lang == name) {
+            return Err(self.error(format!("Unsupported target language {name}")));
+        }
+        if self.language.as_ref().is_some_and(|lang| *lang != name) {
+            return Err(self.error("Use a separate target feature for each language"));
+        }
+        self.language = Some(name);
+        Ok(())
     }
     fn keyword(&mut self, expected: &str) -> Result<(), Diagnostic> {
         let at = self.at().clone();
@@ -333,8 +352,13 @@ impl Parser {
         let mut result = Vec::new();
         if !self.eat(']') {
             loop {
+                let mut action = self.word()?;
+                if self.eat('.') {
+                    action.push('.');
+                    action.push_str(&self.word()?);
+                }
                 result.push(ResourceEffect {
-                    action: self.word()?,
+                    action,
                     resource: self.word()?,
                 });
                 if self.eat(']') {
@@ -380,7 +404,7 @@ impl Parser {
             }
             match field.as_str() {
                 "bind" => {
-                    self.keyword("java")?;
+                    self.language()?;
                     binding = Some(self.string()?);
                 }
                 "effects" => effects = Some(self.effects()?),
@@ -408,7 +432,7 @@ impl Parser {
             name,
             parameters,
             returns,
-            binding: binding.ok_or_else(|| self.error("Target operation requires bind java"))?,
+            binding: binding.ok_or_else(|| self.error("Target operation requires bind"))?,
             effects: effects
                 .ok_or_else(|| self.error("Target operation requires an explicit effects list"))?,
             dependencies: dependencies.ok_or_else(|| {
@@ -444,16 +468,23 @@ impl Parser {
                     self.punct(';')?;
                 }
                 "cover" => {
-                    self.keyword("java")?;
+                    self.language()?;
                     covers.push(self.string()?);
                     self.punct(';')?;
                 }
                 "resource" => {
                     let name = self.word()?;
-                    self.keyword("table")?;
+                    let kind = self.word()?;
+                    if !matches!(
+                        kind.as_str(),
+                        "table" | "file" | "url" | "topic" | "process"
+                    ) {
+                        return Err(self.error("Expected table, file, url, topic or process"));
+                    }
                     let table = self.string()?;
                     self.punct(';')?;
                     resources.push(TargetResource {
+                        kind,
                         name,
                         table,
                         location: at,
@@ -461,7 +492,7 @@ impl Parser {
                 }
                 "boundary" => {
                     let name = self.word()?;
-                    self.keyword("java")?;
+                    self.language()?;
                     let classes = self.strings()?;
                     self.punct(';')?;
                     boundaries.push(TargetBoundary {
@@ -477,7 +508,26 @@ impl Parser {
         if self.kind() != &Kind::End {
             return Err(self.error("Unexpected content after target feature"));
         }
+        let language = self.language.take().unwrap_or_else(|| "java".into());
+        if language != "java" {
+            for operation in &mut operations {
+                for effect in operation
+                    .effects
+                    .iter_mut()
+                    .chain(operation.policies.iter_mut().map(|policy| match policy {
+                        SourcePolicy::Forbid { effect }
+                        | SourcePolicy::NoEffectOnError { effect }
+                        | SourcePolicy::NoEffectOnRejection { effect } => effect,
+                    }))
+                {
+                    if matches!(effect.action.as_str(), "read" | "write") {
+                        effect.action = format!("db.{}", effect.action);
+                    }
+                }
+            }
+        }
         Ok(TargetFeature {
+            language,
             path: path.into(),
             name,
             purpose: purpose.ok_or_else(|| self.error("Target feature requires purpose"))?,
@@ -490,8 +540,9 @@ impl Parser {
     }
 }
 
-/// Parse and locally validate a target without reading or requiring Java source.
-pub fn parse(path: &str, source: &str) -> Result<TargetFeature, Vec<Diagnostic>> {
+/// Read the adapter identity independently of policy lint. Java generation
+/// derives its input from annotations even when a policy is inconsistent.
+pub fn parse_syntax(path: &str, source: &str) -> Result<TargetFeature, Vec<Diagnostic>> {
     if source.len() > 2_000_000 {
         return Err(vec![diagnostic(
             "TARGET_PARSE",
@@ -504,9 +555,18 @@ pub fn parse(path: &str, source: &str) -> Result<TargetFeature, Vec<Diagnostic>>
         )]);
     }
     let tokens = tokenize(path, source).map_err(|d| vec![d])?;
-    let target = Parser { tokens, cursor: 0 }
-        .feature(path)
-        .map_err(|d| vec![d])?;
+    Parser {
+        tokens,
+        cursor: 0,
+        language: None,
+    }
+    .feature(path)
+    .map_err(|d| vec![d])
+}
+
+/// Parse and locally validate a target without reading or requiring host source.
+pub fn parse(path: &str, source: &str) -> Result<TargetFeature, Vec<Diagnostic>> {
+    let target = parse_syntax(path, source)?;
     let errors = lint(std::slice::from_ref(&target));
     if errors.is_empty() {
         Ok(target)
@@ -679,6 +739,10 @@ fn policy_effect(policy: &SourcePolicy) -> &ResourceEffect {
     }
 }
 
+fn boundary_glob(pattern: &str, java: bool) -> Result<Glob, globset::Error> {
+    GlobBuilder::new(pattern).literal_separator(!java).build()
+}
+
 fn boundaries(target: &TargetFeature) -> Vec<(&str, Vec<GlobMatcher>)> {
     target
         .boundaries
@@ -689,7 +753,11 @@ fn boundaries(target: &TargetFeature) -> Vec<(&str, Vec<GlobMatcher>)> {
                 boundary
                     .classes
                     .iter()
-                    .filter_map(|pattern| Glob::new(pattern).ok().map(|g| g.compile_matcher()))
+                    .filter_map(|pattern| {
+                        boundary_glob(pattern, target.language == "java")
+                            .ok()
+                            .map(|g| g.compile_matcher())
+                    })
                     .collect(),
             )
         })
@@ -722,8 +790,9 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
     let mut coverage = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     let mut global_resources = BTreeMap::new();
-    let mut global_tables: BTreeMap<String, &String> = BTreeMap::new();
+    let mut global_tables: BTreeMap<String, (&String, bool)> = BTreeMap::new();
     for target in targets {
+        let java = target.language == "java";
         let at = &target.location;
         if !target.name.split('.').all(identifier) || target.name.is_empty() {
             errors.push(diagnostic("TARGET_NAME", "Invalid target feature name", at));
@@ -745,7 +814,7 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
         if target.covers.is_empty() {
             errors.push(diagnostic(
                 "TARGET_COVERAGE",
-                "Target requires at least one covered Java class",
+                "Target requires at least one covered class or source file",
                 at,
             ));
         }
@@ -757,11 +826,24 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
             ));
         }
         let mut names = BTreeSet::new();
-        let mut resources = BTreeSet::new();
+        let mut resources = BTreeMap::new();
         let mut boundary_names = BTreeSet::new();
         let mut tables = BTreeSet::new();
         for class in &target.covers {
-            if !native_class(class) {
+            if !java
+                && (crate::host::language_for(class) != Some(&target.language)
+                    || !valid_path(class)
+                    || class.contains(['*', '?', '[', ']', '{', '}']))
+            {
+                errors.push(diagnostic(
+                    "TARGET_COVERAGE",
+                    format!(
+                        "Expected an exact repository-relative {} file: {class}",
+                        target.language
+                    ),
+                    at,
+                ));
+            } else if java && !native_class(class) {
                 errors.push(diagnostic(
                     "TARGET_COVERAGE",
                     format!("Coverage must name an exact fully qualified Java class: {class}"),
@@ -771,7 +853,7 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
             if let Some(previous) = coverage.insert(class, &target.name) {
                 errors.push(diagnostic(
                     "TARGET_DUPLICATE_COVERAGE",
-                    format!("Class {class} is already covered by {previous}"),
+                    format!("Source owner {class} is already covered by {previous}"),
                     at,
                 ));
             }
@@ -784,13 +866,25 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
                     &resource.location,
                 ));
             }
-            resources.insert(&resource.name);
-            let table = resource.table.trim().to_ascii_lowercase();
-            if table.is_empty()
-                || table.split('.').count() > 2
-                || !table
-                    .split('.')
-                    .all(|part| identifier(part) && !part.contains('$'))
+            resources.insert(&resource.name, resource.kind.as_str());
+            if java && resource.kind != "table" {
+                errors.push(diagnostic(
+                    "TARGET_RESOURCE",
+                    "Java targets require table resources",
+                    &resource.location,
+                ));
+            }
+            let table = if java {
+                resource.table.trim().to_ascii_lowercase()
+            } else {
+                resource.table.clone()
+            };
+            if table.trim().is_empty()
+                || java
+                    && (table.split('.').count() > 2
+                        || !table
+                            .split('.')
+                            .all(|part| identifier(part) && !part.contains('$')))
             {
                 errors.push(diagnostic(
                     "TARGET_RESOURCE",
@@ -798,6 +892,11 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
                     &resource.location,
                 ));
             }
+            let table = if resource.kind == "table" {
+                table
+            } else {
+                format!("{}:{table}", resource.kind)
+            };
             if !tables.insert(table.clone()) {
                 errors.push(diagnostic(
                     "TARGET_RESOURCE",
@@ -817,8 +916,11 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
                     ));
                 }
             }
-            for (other_table, previous) in &global_tables {
-                if tables_may_alias(other_table, &table) && *previous != &resource.name {
+            for (other_table, (previous, other_java)) in &global_tables {
+                if (other_table == &table
+                    || java && *other_java && tables_may_alias(other_table, &table))
+                    && *previous != &resource.name
+                {
                     errors.push(diagnostic(
                         "TARGET_RESOURCE_CONFLICT",
                         format!(
@@ -829,7 +931,7 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
                     ));
                 }
             }
-            global_tables.insert(table, &resource.name);
+            global_tables.insert(table, (&resource.name, java));
         }
         for boundary in &target.boundaries {
             if !identifier(&boundary.name) || !names.insert(&boundary.name) {
@@ -843,21 +945,22 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
             if boundary.classes.is_empty() {
                 errors.push(diagnostic(
                     "TARGET_BOUNDARY",
-                    "Boundary requires at least one class pattern",
+                    "Boundary requires at least one class or path pattern",
                     &boundary.location,
                 ));
             }
             let mut patterns = BTreeSet::new();
             for pattern in &boundary.classes {
                 if pattern.is_empty()
-                    || pattern.contains(['/', '\\'])
-                    || pattern.chars().any(char::is_whitespace)
-                    || Glob::new(pattern).is_err()
+                    || java && pattern.contains(['/', '\\'])
+                    || !java && !valid_path(pattern)
+                    || java && pattern.chars().any(char::is_whitespace)
+                    || boundary_glob(pattern, java).is_err()
                     || !patterns.insert(pattern)
                 {
                     errors.push(diagnostic(
                         "TARGET_BOUNDARY",
-                        format!("Invalid or duplicate class-name glob {pattern:?}"),
+                        format!("Invalid or duplicate boundary glob {pattern:?}"),
                         &boundary.location,
                     ));
                 }
@@ -868,7 +971,7 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
             if matching(&matchers, class).len() != 1 {
                 errors.push(diagnostic(
                     "TARGET_BOUNDARY",
-                    format!("Covered class {class} must match exactly one boundary"),
+                    format!("Covered owner {class} must match exactly one boundary"),
                     at,
                 ));
             }
@@ -892,6 +995,16 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
                         at,
                     ));
                 }
+                if !java {
+                    if parameter.native_type.trim().is_empty() {
+                        errors.push(diagnostic(
+                            "TARGET_NATIVE_TYPE",
+                            "Expected a native type or ?",
+                            at,
+                        ));
+                    }
+                    continue;
+                }
                 match native_type(&parameter.native_type, false) {
                     Ok(native) => erased.push(native),
                     Err(reason) => errors.push(diagnostic(
@@ -901,34 +1014,59 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
                     )),
                 }
             }
-            if let Err(reason) = native_type(&operation.returns, true) {
-                errors.push(diagnostic(
-                    "TARGET_NATIVE_TYPE",
-                    format!("{}: {reason}", operation.returns),
-                    at,
-                ));
-            }
-            match binding_parts(&operation.binding) {
-                Some((owner, _, parameters)) => {
-                    if !target.covers.iter().any(|c| c == owner) {
-                        errors.push(diagnostic(
-                            "TARGET_BINDING",
-                            format!("Binding owner {owner} is outside target coverage"),
-                            at,
-                        ));
-                    }
-                    if parameters != erased.join(",") {
-                        errors.push(diagnostic("TARGET_BINDING", format!("Binding parameters must use the declared native types' erasure: ({})", erased.join(",")), at));
-                    }
+            if !java {
+                if operation.returns.trim().is_empty() {
+                    errors.push(diagnostic(
+                        "TARGET_NATIVE_TYPE",
+                        "Expected a native return type or ?",
+                        at,
+                    ));
                 }
-                None => errors.push(diagnostic(
-                    "TARGET_BINDING",
-                    format!(
-                        "Expected a canonical Java method binding, got {}",
-                        operation.binding
-                    ),
-                    at,
-                )),
+                if !operation
+                    .binding
+                    .split_once("::")
+                    .is_some_and(|(path, symbol)| {
+                        target.covers.iter().any(|c| c == path)
+                            && !symbol.trim().is_empty()
+                            && !symbol.contains(['/', '\\'])
+                    })
+                {
+                    errors.push(diagnostic(
+                        "TARGET_BINDING",
+                        "Expected a covered repository-relative path::symbol",
+                        at,
+                    ));
+                }
+            } else {
+                if let Err(reason) = native_type(&operation.returns, true) {
+                    errors.push(diagnostic(
+                        "TARGET_NATIVE_TYPE",
+                        format!("{}: {reason}", operation.returns),
+                        at,
+                    ));
+                }
+                match binding_parts(&operation.binding) {
+                    Some((owner, _, parameters)) => {
+                        if !target.covers.iter().any(|c| c == owner) {
+                            errors.push(diagnostic(
+                                "TARGET_BINDING",
+                                format!("Binding owner {owner} is outside target coverage"),
+                                at,
+                            ));
+                        }
+                        if parameters != erased.join(",") {
+                            errors.push(diagnostic("TARGET_BINDING", format!("Binding parameters must use the declared native types' erasure: ({})", erased.join(",")), at));
+                        }
+                    }
+                    None => errors.push(diagnostic(
+                        "TARGET_BINDING",
+                        format!(
+                            "Expected a canonical Java method binding, got {}",
+                            operation.binding
+                        ),
+                        at,
+                    )),
+                }
             }
             if let Some(previous) = bindings.insert(&operation.binding, &target.name) {
                 errors.push(diagnostic(
@@ -952,7 +1090,7 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
             }
             let mut effects = BTreeSet::new();
             for effect in &operation.effects {
-                validate_effect(effect, &resources, at, &mut errors);
+                validate_effect(java, effect, &resources, at, &mut errors);
                 if !effects.insert(effect) {
                     errors.push(diagnostic(
                         "TARGET_EFFECT",
@@ -963,7 +1101,7 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
             }
             let mut policies = BTreeSet::new();
             for policy in &operation.policies {
-                validate_effect(policy_effect(policy), &resources, at, &mut errors);
+                validate_effect(java, policy_effect(policy), &resources, at, &mut errors);
                 if !policies.insert(serde_json::to_string(policy).unwrap()) {
                     errors.push(diagnostic("TARGET_POLICY", "Duplicate target policy", at));
                 }
@@ -974,13 +1112,37 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
     errors
 }
 
+fn valid_path(path: &str) -> bool {
+    !path.contains([':', '\\'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
 fn validate_effect(
+    java: bool,
     effect: &ResourceEffect,
-    resources: &BTreeSet<&String>,
+    resources: &BTreeMap<&String, &str>,
     at: &Location,
     errors: &mut Vec<Diagnostic>,
 ) {
-    if !matches!(effect.action.as_str(), "read" | "write") {
+    if !java
+        && !matches!(
+            effect.action.as_str(),
+            "db.read"
+                | "db.write"
+                | "fs.read"
+                | "fs.write"
+                | "http.request"
+                | "process.spawn"
+                | "message.publish"
+        )
+    {
+        errors.push(diagnostic(
+            "TARGET_EFFECT",
+            format!("Unsupported native effect {}", effect.action),
+            at,
+        ));
+    } else if java && !matches!(effect.action.as_str(), "read" | "write") {
         errors.push(diagnostic(
             "TARGET_EFFECT",
             format!(
@@ -990,7 +1152,23 @@ fn validate_effect(
             at,
         ));
     }
-    if !resources.contains(&effect.resource) {
+    if let Some(kind) = resources.get(&effect.resource) {
+        let expected = match *kind {
+            "file" => "fs.",
+            "url" => "http.",
+            "topic" => "message.",
+            "process" => "process.",
+            // Original native targets used `table` for every literal identity.
+            _ => "",
+        };
+        if !effect.action.starts_with(expected) {
+            errors.push(diagnostic(
+                "TARGET_RESOURCE",
+                format!("{} cannot address a {kind} resource", effect.action),
+                at,
+            ));
+        }
+    } else {
         errors.push(diagnostic(
             "TARGET_RESOURCE",
             format!("Unknown target resource {}", effect.resource),
@@ -1057,6 +1235,24 @@ fn effect_path(start: &str, effect: &ResourceEffect, program: &DerivedProgram) -
     Vec::new()
 }
 
+fn binding(operation: &DerivedOperation) -> &str {
+    if operation.source.language == "java" {
+        &operation.source.symbol
+    } else {
+        &operation.source.id
+    }
+}
+
+fn implementation_effect(target: &TargetFeature, effect: &ResourceEffect) -> ResourceEffect {
+    let mut actual = effect.clone();
+    if target.language != "java" {
+        if let Some(resource) = target.resources.iter().find(|r| r.name == effect.resource) {
+            actual.resource.clone_from(&resource.table);
+        }
+    }
+    actual
+}
+
 /// Check independently authored constraints against the adapter's derived model.
 /// `passed` is static conformance; runtime_required policy results still need
 /// fresh execution evidence. Known violations take precedence over unknowns.
@@ -1073,10 +1269,15 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
     }
     let selected: BTreeSet<_> = targets
         .iter()
-        .flat_map(|target| &target.operations)
-        .flat_map(|declared| {
+        .flat_map(|target| {
+            target
+                .operations
+                .iter()
+                .map(move |op| (&target.language, op))
+        })
+        .flat_map(|(language, declared)| {
             program.operations.values().filter(move |operation| {
-                operation.source.language == "java" && operation.source.symbol == declared.binding
+                &operation.source.language == language && binding(operation) == declared.binding
             })
         })
         .flat_map(|operation| reachable(&operation.source.id, program))
@@ -1114,6 +1315,7 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
     }
     let mut incomplete = false;
     for target in targets {
+        let java = target.language == "java";
         let mut covered_symbols = BTreeSet::new();
         let expected: BTreeSet<_> = target
             .operations
@@ -1129,7 +1331,11 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
             if found.len() != 1 {
                 report.diagnostics.push(diagnostic(
                     "TARGET_CLASS",
-                    format!("Expected one source class {class}, found {}", found.len()),
+                    format!(
+                        "Expected one source {} {class}, found {}",
+                        if java { "class" } else { "file" },
+                        found.len()
+                    ),
                     &target.location,
                 ));
                 continue;
@@ -1154,18 +1360,21 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
                 if !expected.contains(symbol.as_str()) {
                     report.diagnostics.push(diagnostic(
                         "TARGET_UNDECLARED_ENTRY",
-                        format!("Covered public method has no target operation: {symbol}"),
+                        format!(
+                            "Covered public {} has no target operation: {symbol}",
+                            if java { "method" } else { "callable" }
+                        ),
                         &target.location,
                     ));
                 }
             }
         }
-        if let Some(feature) = program.features.get(&target.name) {
+        if let Some(feature) = program.features.get(&target.name).filter(|_| java) {
             for root in &feature.roots {
                 let Some(operation) = program.operations.get(root) else {
                     continue;
                 };
-                if !expected.contains(operation.source.symbol.as_str()) {
+                if !expected.contains(binding(operation)) {
                     report.diagnostics.push(diagnostic(
                         "TARGET_UNDECLARED_ENTRY",
                         format!(
@@ -1177,7 +1386,8 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
                 }
             }
         }
-        for resource in &target.resources {
+        // Native resources are literal identities, not Java adapter mappings.
+        for resource in target.resources.iter().filter(|_| java) {
             let table = resource.table.trim().to_ascii_lowercase();
             let candidates: Vec<_> = inventory
                 .resources
@@ -1239,7 +1449,7 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
             let found: Vec<_> = program
                 .operations
                 .values()
-                .filter(|o| o.source.language == "java" && o.source.symbol == declared.binding)
+                .filter(|o| o.source.language == target.language && binding(o) == declared.binding)
                 .collect();
             if found.len() != 1 {
                 report.diagnostics.push(diagnostic(
@@ -1277,7 +1487,9 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
             {
                 report.diagnostics.push(diagnostic("TARGET_SIGNATURE", format!("Native signature mismatch for {}: target ({}) -> {}, implementation ({}) -> {}", declared.binding, target_types.join(", "), declared.returns, actual_types.join(", "), actual.source.returns), at));
             }
-            if actual.source.feature.as_ref().map(|f| f.name.as_str()) != Some(target.name.as_str())
+            if java
+                && actual.source.feature.as_ref().map(|f| f.name.as_str())
+                    != Some(target.name.as_str())
             {
                 report.diagnostics.push(diagnostic(
                     "TARGET_FEATURE_MARKER",
@@ -1289,7 +1501,11 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
                 ));
             }
             for effect in &actual.effective_effects {
-                if !declared.effects.contains(effect) {
+                if !declared
+                    .effects
+                    .iter()
+                    .any(|allowed| implementation_effect(target, allowed) == *effect)
+                {
                     report.diagnostics.push(diagnostic(
                         "TARGET_EFFECT_EXCEEDED",
                         format!(
@@ -1314,7 +1530,11 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
                     at,
                 ));
             }
-            let owner = source_owner(&declared.binding).unwrap();
+            let owner = if java {
+                source_owner(&declared.binding).unwrap()
+            } else {
+                &actual.source.path
+            };
             let own_boundaries = matching(&matchers, owner);
             let mut allowed: BTreeSet<&str> =
                 declared.dependencies.iter().map(String::as_str).collect();
@@ -1330,7 +1550,9 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
                             .map(|owner| (owner, call.expression.as_str()))
                     })
                     .collect();
-                if let Some(owner) = source_owner(&reached.source.symbol) {
+                if reached.source.language != "java" {
+                    references.push((&reached.source.path, &reached.source.symbol));
+                } else if let Some(owner) = source_owner(&reached.source.symbol) {
                     references.push((owner, &reached.source.symbol));
                 } else {
                     incomplete = true;
@@ -1364,14 +1586,15 @@ pub fn conform(targets: &[TargetFeature], program: &DerivedProgram) -> Conforman
                 }
             }
             for policy in &declared.policies {
-                if !actual.source.policies.contains(policy) {
+                if java && !actual.source.policies.contains(policy) {
                     report.diagnostics.push(diagnostic("TARGET_POLICY_ANNOTATION", format!("{} is missing required source policy {}; removing an annotation cannot remove a target obligation", declared.binding, serde_json::to_string(policy).unwrap()), at));
                 }
+                let observed = implementation_effect(target, policy_effect(policy));
                 let (status, path) = match policy {
                     SourcePolicy::Forbid { effect }
-                        if actual.effective_effects.contains(effect) =>
+                        if actual.effective_effects.contains(&observed) =>
                     {
-                        let path = effect_path(&actual.source.id, effect, program);
+                        let path = effect_path(&actual.source.id, &observed, program);
                         report.diagnostics.push(diagnostic(
                             "TARGET_FORBIDDEN_EFFECT",
                             format!(
@@ -1710,6 +1933,7 @@ target feature Checkout.Discounts {
             let mut target = target();
             target.resources[0].table = table.into();
             target.resources.push(TargetResource {
+                kind: table_kind(),
                 name: "CartWrites".into(),
                 table: alias.into(),
                 location: target.location.clone(),
@@ -1756,6 +1980,7 @@ target feature Checkout.Discounts {
         let mut target = target();
         target.resources[0].table = "public.carts".into();
         target.resources.push(TargetResource {
+            kind: table_kind(),
             name: "ArchivedCarts".into(),
             table: "archive.carts".into(),
             location: target.location.clone(),

@@ -1,0 +1,13 @@
+target feature Checkout {
+  purpose "Preview an order without changing the order table";
+  cover python "checkout.py";
+  boundary Api python ["checkout.py"];
+  boundary Storage python ["store.py"];
+  resource Orders table "orders";
+  operation preview(db: "?") -> "?" {
+    bind python "checkout.py::preview";
+    dependencies [Storage];
+    effects [db.read Orders];
+    forbid [db.write Orders];
+  }
+}

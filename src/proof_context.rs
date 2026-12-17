@@ -289,6 +289,19 @@ fn context_files(
     Ok(after)
 }
 
+/// Check the complete baseline and working inventory without invoking Java.
+/// Comparing only recorded paths misses newly added ignored source/resources.
+pub fn inventory_current(root: &Path, pair: &Pair, context: &Context) -> bool {
+    if pair.git.prefix != context.repository_root {
+        return false;
+    }
+    let Ok(source) = relative(root, Path::new(&context.environment.source_root)) else {
+        return false;
+    };
+    let generated = format!("{source}/{}.java", pair.after.emit.replace('.', "/"));
+    context_files(root, pair, &generated, &source).is_ok_and(|actual| actual == context.files)
+}
+
 fn protected_source(path: &str, source_root: &str) -> bool {
     Path::new(path).starts_with("src") || Path::new(path).starts_with(source_root)
 }
@@ -504,4 +517,54 @@ pub fn capture(
         targets: target_files,
         environment: environment_before,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assurance_rechecks_new_ignored_source_resources() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path();
+        let path = "Checkout.workflow.vitrifi";
+        let source = include_str!("../examples/workflow-checkout/src/main/java/dev/vitrifi/example/checkout/Checkout.Discounts.workflow.vitrifi");
+        let workflow = workflow::parse(path, source).unwrap();
+        let pair = Pair {
+            commit: String::new(),
+            path: path.into(),
+            before_source: source.into(),
+            after_source: source.into(),
+            before: workflow.clone(),
+            after: workflow,
+            git: Git {
+                top: root.into(),
+                prefix: String::new(),
+                commit: String::new(),
+                files: BTreeMap::new(),
+            },
+        };
+        let context = Context {
+            repository_root: String::new(),
+            files: BTreeMap::new(),
+            targets: vec![],
+            environment: Environment {
+                source_root: "src/main/java".into(),
+                analyzer_sha256: String::new(),
+                classpath: vec![],
+                java_runtime: BTreeMap::new(),
+            },
+        };
+        fs::write(root.join(path), source).unwrap();
+        assert!(inventory_current(root, &pair, &context));
+        git_command(root, &["init", "--quiet"]).unwrap();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "src/main/resources/*.xml\n").unwrap();
+        let ignored = root.join("src/main/resources");
+        fs::create_dir_all(&ignored).unwrap();
+        let digest = compiler::workspace_digest(root).unwrap();
+        fs::write(ignored.join("settings.xml"), "new configuration").unwrap();
+        assert_eq!(digest, compiler::workspace_digest(root).unwrap());
+        assert!(!inventory_current(root, &pair, &context));
+    }
 }

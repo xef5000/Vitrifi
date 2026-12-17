@@ -436,3 +436,29 @@ fn failed_compilation_prevents_verification_commands() {
     assert!(!fixture.path().join("should-not-exist.vitrifi").exists());
     assert!(!fixture.path().join(".vitrifi/evidence.json").exists());
 }
+
+#[test]
+fn passing_evidence_does_not_cover_a_different_entry() {
+    let fixture = Fixture::new();
+    fixture.feature_with_check(&[BIN, "--version"], 5);
+    fixture.write("other.vitrifi", "feature Other {}");
+    document(&fixture.cli(&["verify", "feature.vitrifi"]), 0);
+    document(&fixture.cli(&["evidence", "feature.vitrifi"]), 0);
+    for args in [vec!["evidence"], vec!["evidence", "other.vitrifi"]] {
+        let value = document(&fixture.cli(&args), 1);
+        assert_eq!(value["status"], "stale");
+        assert_eq!(value["fresh"], false);
+    }
+}
+
+#[test]
+fn review_compares_decisions_as_records_not_authored_modules() {
+    let fixture = Fixture::new();
+    fixture.git(&["init", "-q"]);
+    fixture.write("app.vitrifi", "feature App {}");
+    fixture.git(&["add", "."]);
+    fixture.git(&["commit", "-qm", "baseline"]);
+    fixture.write("app.decision.vitrifi",r#"{"id":"ADR1","title":"Preview","status":"accepted","context":"Retries","decision":"Read only","consequences":"Revalidate"}"#);
+    let report = document(&fixture.cli(&["review", "--base", "HEAD"]), 0);
+    assert_eq!(report["changes"][0]["after"]["id"], "ADR1");
+}

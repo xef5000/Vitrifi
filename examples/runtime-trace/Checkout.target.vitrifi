@@ -1,0 +1,13 @@
+target feature Checkout {
+  purpose "Submit positive orders without writing rejected orders";
+  cover python "host.py";
+  resource Orders table "orders";
+  boundary App python ["host.py"];
+
+  operation submit(quantity: "int") -> "None" {
+    bind python "host.py::Checkout.submit";
+    effects [db.write Orders];
+    dependencies [];
+    no_effect_on_rejection [db.write Orders];
+  }
+}

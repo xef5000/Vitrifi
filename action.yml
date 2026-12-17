@@ -1,0 +1,51 @@
+name: Vitrifi architecture check
+description: Run a preinstalled Vitrifi CLI against feature-local architecture contracts
+inputs:
+  command:
+    description: Static command (check, lint or conform)
+    default: check
+  root:
+    description: Project root
+    default: '.'
+  base:
+    description: Optional Git ref for strict spec approval
+    default: ''
+  format:
+    description: Output format (github, sarif, markdown, junit, json or text)
+    default: github
+  upload-sarif:
+    description: Upload a SARIF result to GitHub code scanning
+    default: 'false'
+  summary:
+    description: Write Markdown results to the job summary
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        ROOT: ${{ inputs.root }}
+        BASE: ${{ inputs.base }}
+        FORMAT: ${{ inputs.format }}
+        SUMMARY: ${{ inputs.summary }}
+        UPLOAD: ${{ inputs.upload-sarif }}
+      run: |
+        set -euo pipefail
+        case "$COMMAND" in check|lint|conform) ;; *) echo 'Expected check, lint or conform' >&2; exit 2;; esac
+        if [[ "$UPLOAD" == true && "$FORMAT" != sarif ]]; then echo 'Upload requires SARIF' >&2; exit 2; fi
+        if [[ "$SUMMARY" == true && "$FORMAT" != markdown ]]; then echo 'Summary requires Markdown' >&2; exit 2; fi
+        args=("$COMMAND" --root "$ROOT" --format "$FORMAT")
+        if [[ -n "$BASE" ]]; then args+=(--strict --base "$BASE"); fi
+        result=$(mktemp "$RUNNER_TEMP/vitrifi.XXXXXXXX")
+        status=0
+        vitrifi "${args[@]}" > "$result" || status=$?
+        if [[ "$SUMMARY" == true ]]; then cat "$result" >> "$GITHUB_STEP_SUMMARY"; fi
+        if [[ "$UPLOAD" == true && -s "$result" ]]; then echo "sarif=$result" >> "$GITHUB_OUTPUT"; fi
+        if [[ "$FORMAT" == github ]]; then cat "$result"; else sed 's/^/  /' "$result"; fi
+        exit "$status"
+    - if: ${{ !cancelled() && steps.check.outputs.sarif != '' }}
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ steps.check.outputs.sarif }}

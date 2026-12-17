@@ -1,0 +1,11 @@
+target feature Catalog {
+  purpose "Reject unauthorized lookups before attempting reads";
+  cover javascript "catalog.cjs";
+  resource Catalog file "catalog.json";
+  boundary App javascript ["catalog.cjs"];
+  operation lookup(allowed: "boolean", attempt: "Function") -> "Promise" {
+    bind javascript "catalog.cjs::lookup";
+    effects [fs.read Catalog]; dependencies [];
+    no_effect_on_rejection [fs.read Catalog];
+  }
+}

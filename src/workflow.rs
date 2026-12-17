@@ -308,6 +308,7 @@ impl Parser {
                     let table = self.string()?;
                     self.punct(';')?;
                     resources.push(TargetResource {
+                        kind: "table".into(),
                         name,
                         table,
                         location: at,

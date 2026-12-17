@@ -335,3 +335,21 @@ fn multiple_explicit_targets_are_linted_and_missing_selected_files_fail() {
             .0
     );
 }
+
+#[test]
+fn java_generation_is_independent_of_policy_lint() {
+    let fixture = Fixture::new();
+    fixture.adapter(true, true);
+    fixture.write(
+        TARGET,
+        &CONTRACT.replace(
+            "resource Carts table \"carts\";",
+            "resource Carts table \"carts\"; resource Alias table \"public.carts\";",
+        ),
+    );
+    assert!(!fixture.run(&["lint"]).0);
+    let (passed, report) = fixture.run(&["generate"]);
+    assert!(passed, "{report}");
+    assert_eq!(report["target_conformance"], "not_checked");
+    assert!(!fixture.run(&["conform"]).0);
+}

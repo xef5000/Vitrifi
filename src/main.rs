@@ -1,16 +1,41 @@
+mod assurance;
+mod ci;
+mod decisions;
+mod impact;
+mod onboard;
+mod protocols;
+mod trace;
+mod trust;
+mod workbench;
+mod workspace;
+
 use serde_json::{json, Value};
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use vitrifi::{compiler, evidence, java, model::*, proof, review, target, targets, workflows};
+use vitrifi::{
+    adapters, compiler, evidence, java, model::*, proof, review, target, targets, workflows,
+};
 
 const HELP:&str="Vitrifi — a compiled architecture language\n\nUsage: vitrifi <command> [feature.vitrifi] [--root DIR] [--json]\n\n  init       Create a feature-local source file\n  check      Compile and check a feature and its imported contracts (or all features)\n  compile    Emit the linked graph to .vitrifi/program.json (or --out FILE)\n  inspect    Read typed feature contracts in the terminal\n  source     Expand a bound implementation: source feature.vitrifi operation\n  review     Compare architecture declarations with a Git commit: --base REF\n  verify     Explicitly run declared verification commands\n  evidence   Inspect recorded evidence and detect stale inputs\n\nAll paths inside feature files are relative to that feature file.\nCompilation never executes feature source or verification commands.\n";
 
 #[derive(Default)]
 struct Args {
     command: String,
+    hooks: bool,
+    dry_run: bool,
+    record: bool,
+    feature: Option<String>,
+    fail_on: Option<String>,
+    port: Option<u16>,
+    accept: bool,
+    pinned: bool,
+    strict: bool,
+    allow_spec_edit: bool,
+    ci: ci::Options,
+    decisions: std::cell::OnceCell<Value>,
     root: PathBuf,
     entry: Option<PathBuf>,
     member: Option<String>,
@@ -38,12 +63,39 @@ fn arguments() -> Result<Args, String> {
                 args.runner = it.collect();
                 break;
             }
+            "--fail-on" => {
+                args.fail_on = Some(
+                    it.next()
+                        .ok_or("--fail-on requires widening, breaking or any")?,
+                )
+            }
+            "--feature" => args.feature = Some(it.next().ok_or("--feature requires a name")?),
+            "--dry-run" => args.dry_run = true,
+            "--hooks" => args.hooks = true,
+            "--port" => {
+                args.port = Some(
+                    it.next()
+                        .ok_or("--port requires a port")?
+                        .parse()
+                        .map_err(|_| "Invalid --port")?,
+                )
+            }
+            "--accept" => args.accept = true,
+            "--pinned" => args.pinned = true,
+            "--strict" => args.strict = true,
+            "--allow-spec-edit" => args.allow_spec_edit = true,
+            "--format" => args.ci.format = Some(it.next().ok_or("--format requires a value")?),
+            "--baseline" => {
+                args.ci.baseline = Some(it.next().ok_or("--baseline requires a file")?.into())
+            }
+            "--update-baseline" => args.ci.update = true,
             "--java" => args.java = true,
             "--target" => args.targets.push(
                 it.next()
                     .ok_or("--target requires a .target.vitrifi path")?
                     .into(),
             ),
+            "--record" => args.record = true,
             "--check" => args.check_generated = true,
             "--java-analyzer" => {
                 args.analyzer = Some(
@@ -93,14 +145,19 @@ fn arguments() -> Result<Args, String> {
     if args.command.is_empty() {
         args.command = "help".into();
     }
+    args.ci.validate(&args.command)?;
+    args.json |= args.ci.enabled();
     Ok(args)
 }
-fn print_diagnostics(program: &Program) {
+fn print_diagnostics(args: &Args, program: &Program) {
     for d in &program.diagnostics {
         println!(
             "{}:{}:{}: error[{}]: {}",
             d.location.path, d.location.line, d.location.column, d.code, d.message
         );
+        for why in reasons(args, &d.location.path) {
+            println!("  why: {why}");
+        }
     }
 }
 fn type_name(ty: &TypeExpr) -> String {
@@ -118,7 +175,7 @@ fn type_name(ty: &TypeExpr) -> String {
         )
     }
 }
-fn inspect(program: &Program) {
+fn inspect(args: &Args, program: &Program) {
     for module in &program.modules {
         println!(
             "feature {}  ({})\n  {}",
@@ -203,9 +260,64 @@ fn inspect(program: &Program) {
         }
         println!();
     }
-    print_diagnostics(program);
+    print_diagnostics(args, program);
 }
-fn output(_args: &Args, value: &Value) {
+fn reasons(args: &Args, path: &str) -> Vec<String> {
+    args.decisions
+        .get()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| {
+            d["status"] == "accepted"
+                && d["paths"]
+                    .as_array()
+                    .is_some_and(|paths| paths.iter().any(|p| p == path))
+        })
+        .map(|d| {
+            format!(
+                "{} — {} ({})",
+                d["id"].as_str().unwrap_or_default(),
+                d["decision"].as_str().unwrap_or_default(),
+                d["context"].as_str().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+fn output(args: &Args, value: &Value) {
+    let mut annotated = std::borrow::Cow::Borrowed(value);
+    if args
+        .decisions
+        .get()
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
+        for pointer in ["/diagnostics", "/conformance/diagnostics"] {
+            if !value.pointer(pointer).is_some_and(Value::is_array) {
+                continue;
+            }
+            for diagnostic in annotated
+                .to_mut()
+                .pointer_mut(pointer)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(path) = diagnostic["location"]["path"].as_str() {
+                    let why = reasons(args, path);
+                    if !why.is_empty() {
+                        diagnostic["why"] = json!(why);
+                    }
+                }
+            }
+        }
+    }
+    let value = annotated.as_ref();
+    if args.ci.enabled() {
+        args.ci.report.replace(Some(value.clone()));
+        return;
+    }
     println!("{}", serde_json::to_string_pretty(value).unwrap());
 }
 
@@ -214,10 +326,12 @@ fn java_options(args: &Args) -> Result<java::Options, String> {
         .analyzer
         .clone()
         .or_else(|| env::var_os("VITRIFI_JAVA_ANALYZER").map(PathBuf::from))
-        .unwrap_or(env::current_dir().map_err(|e| e.to_string())?.join(format!(
-            "integrations/java/target/vitrifi-java-{}.jar",
-            env!("CARGO_PKG_VERSION")
-        )));
+        // The Maven reactor has its own release version (see pom.xml).
+        .unwrap_or(
+            env::current_dir()
+                .map_err(|e| e.to_string())?
+                .join("integrations/java/target/vitrifi-java-0.3.0.jar"),
+        );
     let java = env::var_os("VITRIFI_JAVA")
         .map(PathBuf::from)
         .or_else(|| env::var_os("JAVA_HOME").map(|p| PathBuf::from(p).join("bin/java")))
@@ -277,7 +391,7 @@ fn execute_proof(args: &Args, root: &Path, command: &str) -> Result<u8, String> 
             "Proof commands accept neither --check, --timeout nor a runner after --".into(),
         );
     }
-    let file = args.member.as_deref().ok_or("Usage: workflow prove FILE.workflow.vitrifi --base REF --out FILE.proof.json; workflow proof-check FILE.proof.json [--base REF]")?;
+    let file = args.member.as_deref().ok_or("Usage: workflow prove FILE.workflow.vitrifi --base REF --out FILE.proof.json; workflow proof-check FILE.proof.json [--base REF] [--record]")?;
     let options = java_options(args)?;
     let certificate = if command == "prove" {
         let base = args
@@ -307,6 +421,14 @@ fn execute_proof(args: &Args, root: &Path, command: &str) -> Result<u8, String> 
         )?;
         certificate
     };
+    if command == "prove" || args.record {
+        assurance::record_proof(
+            root,
+            args.out.as_deref().unwrap_or_else(|| Path::new(file)),
+            &certificate,
+            &options,
+        )?;
+    }
     let mut laws = std::collections::BTreeMap::<String, usize>::new();
     for step in certificate
         .before_steps
@@ -475,6 +597,14 @@ fn execute_targets(args: &Args, root: &Path, paths: &[PathBuf]) -> Result<u8, St
         );
         return Ok(if passed { 0 } else { 1 });
     }
+    let native = adapters::is_native(&set.features);
+    if native && args.command == "evidence" {
+        output(
+            args,
+            &json!({"status":"unsupported","target":identity,"fresh":false,"message":"No trusted runtime evidence provider for this target. Use trace to inspect observations."}),
+        );
+        return Ok(1);
+    }
     if args.command == "evidence" {
         let mut result = java::evidence_status_with_selection(root, &evidence_selection(args))?;
         if result["target"]["revision"] != set.revision
@@ -489,7 +619,7 @@ fn execute_targets(args: &Args, root: &Path, paths: &[PathBuf]) -> Result<u8, St
         output(args, &result);
         return Ok(if passed { 0 } else { 1 });
     }
-    let mut analysis = match java::analyze(root, &java_options(args)?) {
+    let mut analysis = match adapters::analyze(root, &set.features, &java_options(args)?) {
         Ok(analysis) => analysis,
         Err(message) => {
             output(
@@ -506,6 +636,9 @@ fn execute_targets(args: &Args, root: &Path, paths: &[PathBuf]) -> Result<u8, St
         "Native public signatures, resource mappings, modeled effect bounds and source call-target boundaries are compared to authored targets.",
         "Runtime policies still require fresh instrumented scenarios; static conformance does not establish business correctness."
     ]});
+    if native {
+        result["scope"] = json!(analysis.scope);
+    }
     if !set.current(root) {
         result["status"] = json!("stale");
         result["message"] = json!("Target changed during analysis; retry");
@@ -516,13 +649,21 @@ fn execute_targets(args: &Args, root: &Path, paths: &[PathBuf]) -> Result<u8, St
     }
     if result["status"] == "passed" {
         if args.command == "check" {
-            let generated = java::generate(root, &analysis, true)?;
+            let generated = if native && !paths.is_empty() {
+                java::check_selected_views(root, &analysis)?
+            } else {
+                java::generate(root, &analysis, true)?
+            };
             if generated["status"] != "passed" {
                 result["status"] = generated["status"].clone();
             }
             result["generated"] = generated;
         } else if args.command == "compile" {
             result["analysis"] = json!(analysis);
+        } else if args.command == "verify" && native {
+            result["status"] = json!("unsupported");
+            result["executed"] = json!(false);
+            result["message"] = json!("No trusted runtime adapter for this target. Use trace for observed scenarios, not verification.");
         } else if args.command == "verify" {
             analysis.inputs.extend(set.inputs.clone());
             let context = java::TargetContext {
@@ -552,6 +693,9 @@ fn execute_targets(args: &Args, root: &Path, paths: &[PathBuf]) -> Result<u8, St
                 Some(&context),
                 automatic.then_some(discovered.as_slice()),
             )?;
+            if set.current(root) {
+                assurance::record_execution(root, &verified)?;
+            }
             verified["conformance"] = json!(conformance);
             result = verified;
         }
@@ -566,6 +710,9 @@ fn execute_targets(args: &Args, root: &Path, paths: &[PathBuf]) -> Result<u8, St
         if args.command == "verify" && result.get("workspace_revision").is_some() {
             evidence::save(root, "java-evidence.json", &result)?;
         }
+    }
+    if args.command == "conform" {
+        assurance::record(root, &set, &analysis, &result)?;
     }
     let passed = result["status"] == "passed";
     if passed && args.command == "compile" {
@@ -617,7 +764,34 @@ fn execute_java(args: &Args, root: &Path, expect_no_targets: bool) -> Result<u8,
         output(args, &result);
         return Ok(if result["status"] == "passed" { 0 } else { 1 });
     }
-    let analysis = java::analyze(root, &options)?;
+    let analysis =
+        if args.command == "generate" && !args.java && !targets::discover(root)?.is_empty() {
+            let set = targets::load(root, &[])?;
+            if !set.diagnostics.is_empty()
+                && !set.files.iter().all(|path| {
+                    compiler::read_inside(root, path).is_ok_and(|s| {
+                        target::parse_syntax(path, &s).is_ok_and(|t| t.language == "java")
+                    })
+                })
+            {
+                output(
+                    args,
+                    &json!({"status":"failed","diagnostics":set.diagnostics}),
+                );
+                return Ok(1);
+            }
+            if adapters::is_native(&set.features) {
+                let analysis = adapters::analyze(root, &set.features, &options)?;
+                if !set.current(root) {
+                    return Err("Targets changed during generation; retry".into());
+                }
+                analysis
+            } else {
+                java::analyze(root, &options)?
+            }
+        } else {
+            java::analyze(root, &options)?
+        };
     if expect_no_targets && !targets::discover(root)?.is_empty() {
         output(args, &stale_target_selection());
         return Ok(1);
@@ -639,6 +813,9 @@ fn execute_java(args: &Args, root: &Path, expect_no_targets: bool) -> Result<u8,
         if args.command == "verify" && result.get("workspace_revision").is_some() {
             evidence::save(root, "java-evidence.json", &result)?;
         }
+    }
+    if args.command == "generate" && !args.check_generated && result["status"] == "passed" {
+        assurance::record_views(root, &analysis)?;
     }
     if args.command == "generate" && !targets::discover(root)?.is_empty() {
         result["target_conformance"] = json!("not_checked");
@@ -666,11 +843,17 @@ fn execute_java(args: &Args, root: &Path, expect_no_targets: bool) -> Result<u8,
 }
 
 fn execute(args: &Args) -> Result<u8, String> {
+    if args.record
+        && !(args.command == "workflow" && args.entry.as_deref() == Some(Path::new("proof-check")))
+    {
+        return Err("--record requires workflow proof-check".into());
+    }
     if args.command == "help" {
         print!("{HELP}");
+        println!("{TOOLS}");
         println!("\nGenerated Java/Spring workflow (JDK 21+):\n  generate   Derive feature-local .vitrifi files from annotated Java source\n  generate --check  Check generated snapshots without writing\n  check/inspect/review/verify --java  Analyze implementation-derived facts\n\n  --java-analyzer JAR   Or VITRIFI_JAVA_ANALYZER\n  --classpath-file FILE   Defaults to target/vitrifi-classpath.txt inside --root\n  --source-root DIR       Defaults to src/main/java inside --root\n  verify --java -- COMMAND...  Explicit instrumented test command\n  --timeout SECONDS       Verification limit; defaults to 120\n\nGenerated .vitrifi snapshots automatically select Java analysis.\n");
-        println!("Executable workflow pilot:\n  workflow lint|build|check|verify [FILE.workflow.vitrifi] --root DIR\n  build validates Java actions before emitting Spring services.\n  verify accepts -- COMMAND... for instrumented scenarios.\n  workflow prove FILE --base REF --out FILE.proof.json\n  workflow proof-check FILE.proof.json [--base REF]\n");
-        println!("Authored architecture targets:\n  lint --target FILE      Check a .target.vitrifi without Java or implementation\n  conform --target FILE   Compare authored constraints to Java source facts\n  verify --target FILE -- COMMAND...  Check conformance and target-linked evidence\n  --target FILE           Repeat to check several feature-local targets\n\ncheck, inspect, compile, verify and evidence discover .target.vitrifi files by default.\nUse explicit --target paths in CI so deleting a target cannot remove its obligations.\n");
+        println!("Executable workflow pilot:\n  workflow lint|build|check|verify [FILE.workflow.vitrifi] --root DIR\n  build validates Java actions before emitting Spring services.\n  verify accepts -- COMMAND... for instrumented scenarios.\n  workflow prove FILE --base REF --out FILE.proof.json\n  workflow proof-check FILE.proof.json [--base REF] [--record]\n");
+        println!("Authored architecture targets:\n  lint --target FILE      Check a .target.vitrifi without Java or implementation\n  conform --target FILE   Compare authored constraints to source facts\n  verify --target FILE -- COMMAND...  Check conformance and target-linked evidence\n  --target FILE           Repeat to check several feature-local targets\n\ncheck, inspect, compile, verify and evidence discover .target.vitrifi files by default.\nUse explicit --target paths in CI so deleting a target cannot remove its obligations.\n");
         return Ok(0);
     }
     if args.command == "version" {
@@ -680,6 +863,9 @@ fn execute(args: &Args) -> Result<u8, String> {
     let root = args.root.canonicalize().map_err(|e| e.to_string())?;
     if !root.is_dir() {
         return Err("--root must name a directory".into());
+    }
+    if let Some(code) = tools(args, &root)? {
+        return Ok(code);
     }
     if args.command == "workflow" {
         return execute_workflows(args, &root);
@@ -773,7 +959,15 @@ fn execute(args: &Args) -> Result<u8, String> {
         return Ok(0);
     }
     if args.command == "evidence" {
-        let value = evidence::status(&root)?;
+        let mut value = evidence::status(&root)?;
+        if value["fresh"] == true {
+            let program = compiler::compile(&root, args.entry.as_deref())?;
+            if !program.diagnostics.is_empty() || value["compilation_revision"] != program.revision
+            {
+                value = json!({"status":"stale", "fresh":false, "recorded_status":value["status"],
+                    "message":"Evidence does not cover this feature selection. Verify the same selection first."});
+            }
+        }
         let code = if value["status"] == "passed" { 0 } else { 1 };
         output(args, &value);
         return Ok(code);
@@ -810,7 +1004,7 @@ fn execute(args: &Args) -> Result<u8, String> {
                     &json!({"status":if passed{"passed"}else{"failed"},"revision":program.revision,"features":program.modules.len(),"source_files":program.host_files.len(),"diagnostics":program.diagnostics,"limitations":program.limitations}),
                 );
             } else {
-                print_diagnostics(&program);
+                print_diagnostics(args, &program);
                 println!(
                     "{}: {} feature modules, {} source files, {} relationships",
                     if passed { "PASS" } else { "FAIL" },
@@ -827,7 +1021,7 @@ fn execute(args: &Args) -> Result<u8, String> {
             if args.json {
                 output(args, &json!(program));
             } else {
-                inspect(&program);
+                inspect(args, &program);
             }
         }
         "compile" => {
@@ -835,7 +1029,7 @@ fn execute(args: &Args) -> Result<u8, String> {
                 if args.json {
                     output(args, &json!(program));
                 } else {
-                    print_diagnostics(&program);
+                    print_diagnostics(args, &program);
                 }
                 return Ok(1);
             }
@@ -866,7 +1060,7 @@ fn execute(args: &Args) -> Result<u8, String> {
                         &json!({"status":"compile_failed","diagnostics":program.diagnostics}),
                     );
                 } else {
-                    print_diagnostics(&program);
+                    print_diagnostics(args, &program);
                 }
                 return Ok(1);
             }
@@ -925,7 +1119,7 @@ fn execute(args: &Args) -> Result<u8, String> {
                         &json!({"status":"compile_failed","diagnostics":program.diagnostics}),
                     );
                 } else {
-                    print_diagnostics(&program);
+                    print_diagnostics(args, &program);
                 }
                 return Ok(1);
             }
@@ -938,9 +1132,21 @@ fn execute(args: &Args) -> Result<u8, String> {
     }
     Ok(if passed { 0 } else { 1 })
 }
+fn run(args: &Args) -> Result<u8, String> {
+    let result = execute(args);
+    if !args.ci.enabled() {
+        return result;
+    }
+    let (code, value) = match result {
+        Ok(code) => (code, args.ci.report.take().ok_or("Missing command report")?),
+        Err(error) => (2, json!({"status":"error","error":error})),
+    };
+    args.ci.finish(&args.root, &args.command, code, value)
+}
+
 fn main() -> ExitCode {
     match arguments() {
-        Ok(args) => match execute(&args) {
+        Ok(args) => match run(&args) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 if args.json {
@@ -956,4 +1162,257 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+const TOOLS: &str = r#"Working with an existing repository:
+  scan | languages | doctor     Inspect implementation coverage and prerequisites
+  draft [PATH] | setup [--hooks]  Start with reviewed ownership and agent guidance
+  skill list|show|install|uninstall [--dry-run]  Manage agent instructions
+  hook list|install|uninstall [--dry-run]      Manage local checks
+  impact FILE                   Trace declared callers, checks and effect sites
+  map | contract FILE | vet     Inspect architecture before editing
+  decisions [ID] | why FILE | assurance    Review intent and evidence limits
+  diff --base REF [--fail-on widening|breaking|any]  Review spec changes
+  history [FILE]              Inspect committed architecture changes
+  pin [--check | --accept]      Compare or explicitly accept the spec lock
+  check --strict --base REF     Reject unapproved changes (exit 3)
+  check --pinned                Require the lock even when absent
+  --allow-spec-edit             Skip the spec gate for one authorized invocation
+  --format json|text|sarif|github|markdown|junit
+  --baseline FILE [--update-baseline]  Track existing static findings
+  report [--out FILE] | serve [--port PORT]  Browse a local architecture report
+  --base REF --feature NAME   Include review changes or focus a feature
+  trace FILE --target FILE      Evaluate recorded observations, not proof
+  mcp | lsp                     Read-only tools over stdio
+  doc [TOPIC]                   Read the bundled reference offline
+"#;
+
+fn tools(args: &Args, root: &Path) -> Result<Option<u8>, String> {
+    let cmd = args.command.as_str();
+    let entry = args.entry.as_deref();
+    let base = args.base.as_deref();
+    let gated = matches!(cmd, "lint" | "check" | "conform" | "verify")
+        || (cmd == "workflow"
+            && matches!(
+                entry.and_then(Path::to_str),
+                Some("lint" | "check" | "verify" | "build")
+            ));
+    if (args.strict || args.pinned || args.allow_spec_edit) && !gated {
+        return Err("Spec gate options require lint, check, conform or verify".into());
+    }
+    if args.strict && base.is_none() {
+        return Err("--strict requires --base REF".into());
+    }
+    if args.accept && (cmd != "pin" || args.check_generated || base.is_some()) {
+        return Err("Use pin --accept without --check or --base".into());
+    }
+    if args.dry_run && !matches!(cmd, "skill" | "hook") {
+        return Err("--dry-run requires skill or hook".into());
+    }
+    if args.fail_on.is_some() && cmd != "diff" {
+        return Err("--fail-on requires diff".into());
+    }
+    if args.feature.is_some() && !matches!(cmd, "serve" | "report") {
+        return Err("--feature requires serve or report".into());
+    }
+    if args.hooks && cmd != "setup" || args.port.is_some() && cmd != "serve" {
+        return Err("--hooks requires setup; --port requires serve".into());
+    }
+    if gated {
+        let locked = root
+            .join("vitrifi.lock")
+            .try_exists()
+            .map_err(|e| e.to_string())?;
+        if !args.allow_spec_edit
+            && (locked || root.join("vitrifi.lock").is_symlink() || args.pinned || args.strict)
+        {
+            let explicit = if cmd == "workflow" {
+                args.member.as_deref().map(Path::new)
+            } else {
+                entry
+            };
+            if explicit.is_some() || !args.targets.is_empty() {
+                let files = compiler::repository_files(root)?;
+                for path in explicit
+                    .into_iter()
+                    .chain(args.targets.iter().map(PathBuf::as_path))
+                {
+                    let full = root.join(path);
+                    let relative = full
+                        .canonicalize()
+                        .ok()
+                        .and_then(|p| p.strip_prefix(root).ok().map(compiler::slash));
+                    if !relative.is_some_and(|p| files.binary_search(&p).is_ok()) {
+                        output(
+                            args,
+                            &json!({"status":"drift","executed":false,"diagnostics":[{"code":"SPEC_EDIT_UNACCEPTED","location":compiler::location(&compiler::slash(path)),"message":"Explicit selection is outside the pinned inventory"}]}),
+                        );
+                        return Ok(Some(3));
+                    }
+                }
+            }
+            if let Some(report) = trust::gate(
+                root,
+                if args.strict || args.pinned {
+                    base
+                } else {
+                    None
+                },
+            )? {
+                output(args, &report);
+                return Ok(Some(3));
+            }
+        }
+        match decisions::list(root) {
+            Ok(records) => {
+                let _ = args.decisions.set(records);
+            }
+            Err(error) => {
+                output(
+                    args,
+                    &json!({"status":"failed","diagnostics":[{"code":"INVALID_DECISION","message":error}]}),
+                );
+                return Ok(Some(1));
+            }
+        }
+    }
+    if !matches!(
+        cmd,
+        "skill"
+            | "hook"
+            | "why"
+            | "impact"
+            | "scan"
+            | "languages"
+            | "doctor"
+            | "draft"
+            | "setup"
+            | "map"
+            | "contract"
+            | "vet"
+            | "assurance"
+            | "decisions"
+            | "pin"
+            | "diff"
+            | "history"
+            | "report"
+            | "serve"
+            | "mcp"
+            | "lsp"
+            | "trace"
+            | "doc"
+    ) {
+        return Ok(None);
+    }
+    if args.member.is_some()
+        || !args.runner.is_empty()
+        || (!args.targets.is_empty() && cmd != "trace")
+        || (entry.is_some()
+            && !matches!(
+                cmd,
+                "impact"
+                    | "why"
+                    | "skill"
+                    | "hook"
+                    | "contract"
+                    | "decisions"
+                    | "draft"
+                    | "history"
+                    | "trace"
+                    | "doc"
+                    | "scan"
+            ))
+    {
+        return Err(format!("Unexpected arguments for {cmd}"));
+    }
+    let code = match cmd {
+        "impact" => impact::run(root, entry, args.json)?,
+        "hook" => onboard::hook(root, entry, args.dry_run, args.json)?,
+        "skill" => onboard::skill(root, entry, args.dry_run, args.json)?,
+        "scan" | "languages" | "doctor" | "draft" | "setup" => {
+            onboard::run(cmd, root, entry, args.hooks, args.json)?
+        }
+        "map" | "contract" | "vet" | "assurance" => workspace::run(cmd, root, entry, args.json)?,
+        "decisions" | "why" => decisions::run(root, entry, args.json)?,
+        "pin" | "diff" | "history" => trust::run(
+            if args.accept { "pin-accept" } else { cmd },
+            root,
+            entry,
+            base,
+            args.json,
+            args.fail_on.as_deref(),
+        )?,
+        "report" | "serve" => workbench::run(
+            cmd,
+            root,
+            args.out.as_deref(),
+            args.port.unwrap_or(7878),
+            base,
+            args.feature.as_deref(),
+        )?,
+        "mcp" | "lsp" => protocols::run(cmd, root)?,
+        "trace" => trace::run(root, entry, &args.targets, args.json)?,
+        "doc" => reference(entry, args.json)?,
+        _ => unreachable!(),
+    };
+    Ok(Some(code))
+}
+
+fn topics() -> &'static [(&'static str, &'static str)] {
+    macro_rules! topics { ($($topic:literal),*) => { [$(($topic, include_str!(concat!("../docs/",$topic,".md")))),*] }; }
+    &topics!(
+        "architecture",
+        "assurance",
+        "language",
+        "reading-vitrifi",
+        "targets",
+        "java-spring",
+        "workflows",
+        "proof-certificates",
+        "map-and-contract",
+        "native-languages",
+        "python",
+        "typescript",
+        "rust",
+        "go",
+        "cpp",
+        "managed",
+        "sql",
+        "decisions",
+        "effects",
+        "trace",
+        "trust",
+        "workbench",
+        "protocols",
+        "mcp",
+        "lsp",
+        "onboarding",
+        "impact",
+        "ci",
+        "polyglot"
+    )
+}
+fn reference(entry: Option<&Path>, json: bool) -> Result<u8, String> {
+    let pages = topics();
+    if let Some(entry) = entry {
+        let (topic, body) = pages
+            .iter()
+            .find(|(name, _)| Path::new(name) == entry)
+            .ok_or("Unknown topic; run vitrifi doc to list topics")?;
+        if json {
+            println!("{}", json!({"topic":topic,"body":body}));
+        } else {
+            print!("{body}");
+        }
+    } else {
+        let names: Vec<_> = pages.iter().map(|(name, _)| name).collect();
+        if json {
+            println!("{}", json!({"topics":names}));
+        } else {
+            for name in names {
+                println!("{name}");
+            }
+        }
+    }
+    Ok(0)
 }

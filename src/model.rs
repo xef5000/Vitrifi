@@ -117,11 +117,15 @@ pub struct Module {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostSymbol {
+    #[serde(default)]
+    pub callable: bool,
     pub name: String,
     pub signature: String,
     pub line: usize,
     pub end_line: usize,
     pub calls: Vec<String>,
+    #[serde(default)]
+    pub call_sites: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

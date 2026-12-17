@@ -42,6 +42,10 @@ fn fields(path: &str, source: Option<&str>) -> Result<BTreeMap<String, Value>, S
     let Some(source) = source else {
         return Ok(BTreeMap::new());
     };
+    if path.ends_with(".decision.vitrifi") {
+        let decision: Value = serde_json::from_str(source).map_err(|e| format!("{path}: {e}"))?;
+        return Ok(BTreeMap::from([("decision".into(), decision)]));
+    }
     let module = parser::parse(path, source).map_err(|e| serde_json::to_string(&e).unwrap())?;
     let mut entries = BTreeMap::from([
         ("feature".into(), json!(module.name)),

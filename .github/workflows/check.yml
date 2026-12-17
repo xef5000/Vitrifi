@@ -30,8 +30,16 @@ jobs:
           cargo +stable fmt --all --check
           cargo +stable test --locked
           cargo +stable build --locked
+      - name: Check native targets and agent workflows
+        run: |
+          ./target/debug/vitrifi check --root examples/polyglot --format github
+          ./target/debug/vitrifi contract checkout.py --root examples/polyglot --json
+          ./target/debug/vitrifi impact storage/repository.py --root examples/checkout --json
+          ./target/debug/vitrifi trace sample.trace.json --root examples/runtime-trace --target Checkout.target.vitrifi --json
       - name: Check Java and Spring runtime
         run: mvn --batch-mode --no-transfer-progress install
+      - name: Compare native and Java SQL classifiers
+        run: python3 scripts/test-sql-parity.py
       - name: Check authored architecture target
         run: |
           ./target/debug/vitrifi lint --root examples/spring-checkout --target src/main/java/dev/vitrifi/example/checkout/Checkout.Discounts.target.vitrifi

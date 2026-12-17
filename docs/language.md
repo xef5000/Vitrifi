@@ -2,7 +2,7 @@
 
 For executable orchestration that generates a Spring service, see the [compiled workflow language](workflows.md). Its syntax and guarantees are separate from authored targets and generated implementation views.
 
-This reference covers the authored declaration language retained from v0.2. Vitrifi 0.3 also provides a [Java/Spring generation and verification workflow](java-spring.md): generated `.vitrifi` views use this vocabulary, while source analysis and runtime evidence establish the supported implementation relationships.
+This reference covers the authored declaration language retained from v0.2. Vitrifi also provides a [Java/Spring generation and verification workflow](java-spring.md): generated `.vitrifi` views use this vocabulary, while source analysis and runtime evidence establish the supported implementation relationships.
 
 The newer [`target feature` language](targets.md) has its own reference. It uses `.target.vitrifi` files, native Java type literals, table mappings, and class-based boundaries to constrain the implementation independently. Its syntax and checks differ from the declarations below.
 
@@ -230,6 +230,8 @@ The unquoted word selects the host language, the first string selects a file rel
 | `javascript` | `.js`, `.jsx`, `.mjs`, `.cjs` | `"submitCoupon"` |
 | `typescript` | `.ts`, `.tsx` | `"handleCoupon"` |
 | `java` | `.java` | `"DiscountAudit.record"` |
+
+Additional bindings: `go`, `rust`, `c`, `cpp`, `csharp`, `kotlin` and `php`. See the [extension and selector table](native-languages.md) and [native target syntax](polyglot.md).
 
 The language must match the file's supported extension. The compiler parses selected host files with Tree-sitter and checks that the selector identifies exactly one extracted definition. A containing class commonly qualifies a method name. A missing, renamed, or ambiguous selector causes a diagnostic. The same file/symbol cannot be owned by two compiled operations; import and reference the existing operation instead.
 
