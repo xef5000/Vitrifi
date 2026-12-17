@@ -1,5 +1,6 @@
 //! Structural comparisons and read-only preflight for approved architecture.
 mod git;
+mod review;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -77,7 +78,7 @@ fn document(path: &str, source: &str) -> Result<Document, String> {
         return Ok(Document::from([("decision".into(), record)]));
     }
     let mut tree = if path.ends_with(".target.vitrifi") {
-        target::parse(path, source).map(|v| json!(v))
+        target::parse_syntax(path, source).map(|v| json!(v))
     } else if path.ends_with(".workflow.vitrifi") {
         workflow::parse(path, source).map(|v| json!(v))
     } else {
@@ -154,43 +155,6 @@ fn delta<'a, T: PartialEq>(
         })
 }
 
-// Review hints describe syntactic changes in authority, not a proof that the
-// implementation gained a reachable capability.
-fn review_hints(before: Option<&Value>, after: Option<&Value>) -> Vec<Value> {
-    let body = |item: Option<&Value>| {
-        item.map(|v| v.get("body").unwrap_or(v))
-            .cloned()
-            .unwrap_or_default()
-    };
-    let old = body(before);
-    let new = body(after);
-    let mut hints = vec![];
-    for (field, direction) in [
-        ("effects", "granted"),
-        ("dependencies", "granted"),
-        ("allows", "granted"),
-        ("policies", "removed"),
-        ("ensures", "removed"),
-        ("requires", "removed"),
-        ("no_effect_on_rejection", "removed"),
-    ] {
-        let (items, other) = if direction == "granted" {
-            (&new[field], &old[field])
-        } else {
-            (&old[field], &new[field])
-        };
-        for item in items.as_array().into_iter().flatten() {
-            if !other.as_array().is_some_and(|values| values.contains(item)) {
-                hints.push(json!({"field":field,"change":direction,"value":item}));
-            }
-        }
-    }
-    if new["kind"] == "check" && (old["command"] != new["command"] || old["cwd"] != new["cwd"]) {
-        hints.push(json!({"field":"check","change":"execution_changed"}));
-    }
-    hints
-}
-
 fn changes(before: &Snapshot, after: &Snapshot) -> Vec<Value> {
     let mut result = vec![];
     let empty = Document::new();
@@ -198,10 +162,47 @@ fn changes(before: &Snapshot, after: &Snapshot) -> Vec<Value> {
         let old = before.get(path).unwrap_or(&empty);
         let new = after.get(path).unwrap_or(&empty);
         for (key, change) in delta(old, new) {
-            result.push(json!({"path":path,"declaration":key,"change":change,"review_hints":review_hints(old.get(key), new.get(key)),"before":old.get(key),"after":new.get(key)}));
+            let hints = review::hints(key, old.get(key), new.get(key));
+            let severity = review::LEVELS
+                .into_iter()
+                .find(|level| hints.iter().any(|h| h["severity"] == *level))
+                .unwrap_or("editorial");
+            result.push(json!({
+                "path":path,"declaration":key,"change":change,"severity":severity,
+                "review_hints":hints,"before":old.get(key),"after":new.get(key)
+            }));
         }
     }
     result
+}
+
+pub fn diff(root: &Path, base: &str) -> Result<Value, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    compare(&root, base, None)
+}
+
+fn compare(root: &Path, base: &str, entry: Option<&str>) -> Result<Value, String> {
+    let revision = git::merge_base(root, base)?;
+    let old = git::snapshot(root, &revision, entry, false, document)?;
+    let new = current(root, entry, document)?;
+    let changes = changes(&old, &new);
+    let severities: Vec<_> = review::LEVELS
+        .into_iter()
+        .filter(|level| {
+            changes.iter().any(|c| {
+                c["severity"] == *level
+                    || c["review_hints"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|hint| hint["severity"] == *level)
+            })
+        })
+        .collect();
+    Ok(
+        json!({"base":revision,"changes":changes,"severity":severities.first(),"severities":severities,
+        "status":if changes.is_empty(){"unchanged"}else{"changed"}}),
+    )
 }
 
 fn fingerprint(_: &str, source: &str) -> Result<String, String> {
@@ -304,10 +305,14 @@ fn print_changes(report: &Value) {
     if let Some(changes) = report["changes"].as_array() {
         for c in changes {
             println!(
-                "  {} {} {}",
+                "  {} {} {}{}",
                 c["change"].as_str().unwrap_or_default(),
                 c["path"].as_str().unwrap_or_default(),
-                c["declaration"].as_str().unwrap_or_default()
+                c["declaration"].as_str().unwrap_or_default(),
+                c["severity"]
+                    .as_str()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default()
             );
             for hint in c["review_hints"].as_array().into_iter().flatten() {
                 println!("    review: {hint}");
@@ -325,7 +330,13 @@ pub fn run(
     entry: Option<&Path>,
     base: Option<&str>,
     json: bool,
+    fail_on: Option<&str>,
 ) -> Result<u8, String> {
+    if fail_on.is_some()
+        && (command != "diff" || !matches!(fail_on, Some("widening" | "breaking" | "any")))
+    {
+        return Err("Expected diff --fail-on widening|breaking|any".into());
+    }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let path = entry
         .map(|p| {
@@ -346,11 +357,12 @@ pub fn run(
     }
     let report = match command {
         "diff" => {
-            let revision = git::merge_base(&root, base.ok_or("diff requires --base REF")?)?;
-            let old = git::snapshot(&root, &revision, entry, false, document)?;
-            let new = current(&root, entry, document)?;
-            let changes = changes(&old, &new);
-            json!({"base":revision,"changes":changes,"status":if changes.is_empty(){"unchanged"}else{"changed"}})
+            let base = base.ok_or("diff requires --base REF")?;
+            if entry.is_none() {
+                diff(&root, base)?
+            } else {
+                compare(&root, base, entry)?
+            }
         }
         "history" => json!({"history":git::history(&root,entry)?}),
         "pin-accept" if base.is_some() || entry.is_some() => {
@@ -386,5 +398,16 @@ pub fn run(
         );
         print_changes(&report);
     }
-    Ok(if report["status"] == "drift" { 3 } else { 0 })
+    let rejected = match fail_on {
+        Some("any") => report["status"] == "changed",
+        Some(level) => report["severities"]
+            .as_array()
+            .is_some_and(|levels| levels.iter().any(|v| v == level)),
+        None => false,
+    };
+    Ok(if rejected || report["status"] == "drift" {
+        3
+    } else {
+        0
+    })
 }

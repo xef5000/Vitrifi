@@ -1,9 +1,9 @@
 # Native effect evidence
 
-`vitrifi::effects::analyze(language, source)` walks Tree-sitter call sites in source order for `python`, `javascript`, `typescript`, `tsx`, `go` and `rust`. It returns the one-based starting `line`, syntactic `call`, `operation`, and optional `resource`. For example, `db.execute("SELECT id FROM App.Users WHERE id = ?", args)` in Python produces:
+`vitrifi::effects::analyze(language, source)` walks Tree-sitter call sites in source order for `python`, `javascript`, `typescript`, `tsx`, `go`, `rust`, [C/C++](cpp.md) and [C#/Kotlin](managed.md). It returns the one-based starting `line` and byte `column`, syntactic `call`, `operation`, and optional `resource`. For example, `db.execute("SELECT id FROM App.Users WHERE id = ?", args)` in Python produces:
 
 ```json
-{"line":1,"call":"db.execute","operation":"db.read","resource":"app.users"}
+{"line":1,"column":1,"call":"db.execute","operation":"db.read","resource":"app.users"}
 ```
 
 ## SQL
@@ -16,7 +16,7 @@ Only a complete, single-table literal statement is classified:
 - `db.write`: `INSERT INTO` with one `VALUES` tuple, `UPDATE` with scalar assignments, or `DELETE FROM`.
 - `db.unknown`: a recognized SQL call with dynamic or unsupported SQL. The resource is absent. No SQL text or bound parameters are included in the result.
 
-Table names are unquoted ASCII identifiers with at most one schema prefix, normalized to lowercase. Optional `WHERE` clauses support simple comparisons and `IS [NOT] NULL` joined by `AND` or `OR`. Scalars include numbers, booleans, `NULL`, `?`, `$1`, `:name` and `%s`. A final semicolon is allowed. Joins, nested queries, functions, quoted values, comments and additional statements are outside the grammar. This is not a dialect validator or the Java/JDBC runtime classifier.
+Table names are unquoted ASCII identifiers with at most one schema prefix, normalized to lowercase. Optional `WHERE` clauses support simple comparisons and `IS [NOT] NULL` joined by `AND` or `OR`. Scalars include numbers, booleans, `NULL`, `?`, `$1`, `:name` and `%s`. A final semicolon is allowed. Joins, nested queries, functions, quoted values, comments and additional statements are outside the grammar. See [shared SQL vectors](sql.md) for documented differences from Java/JDBC; neither classifier validates a dialect.
 
 ## Library calls
 

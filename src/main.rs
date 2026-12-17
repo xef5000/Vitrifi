@@ -1,3 +1,4 @@
+mod assurance;
 mod ci;
 mod decisions;
 mod impact;
@@ -25,6 +26,9 @@ struct Args {
     command: String,
     hooks: bool,
     dry_run: bool,
+    record: bool,
+    feature: Option<String>,
+    fail_on: Option<String>,
     port: Option<u16>,
     accept: bool,
     pinned: bool,
@@ -59,6 +63,13 @@ fn arguments() -> Result<Args, String> {
                 args.runner = it.collect();
                 break;
             }
+            "--fail-on" => {
+                args.fail_on = Some(
+                    it.next()
+                        .ok_or("--fail-on requires widening, breaking or any")?,
+                )
+            }
+            "--feature" => args.feature = Some(it.next().ok_or("--feature requires a name")?),
             "--dry-run" => args.dry_run = true,
             "--hooks" => args.hooks = true,
             "--port" => {
@@ -84,6 +95,7 @@ fn arguments() -> Result<Args, String> {
                     .ok_or("--target requires a .target.vitrifi path")?
                     .into(),
             ),
+            "--record" => args.record = true,
             "--check" => args.check_generated = true,
             "--java-analyzer" => {
                 args.analyzer = Some(
@@ -379,7 +391,7 @@ fn execute_proof(args: &Args, root: &Path, command: &str) -> Result<u8, String> 
             "Proof commands accept neither --check, --timeout nor a runner after --".into(),
         );
     }
-    let file = args.member.as_deref().ok_or("Usage: workflow prove FILE.workflow.vitrifi --base REF --out FILE.proof.json; workflow proof-check FILE.proof.json [--base REF]")?;
+    let file = args.member.as_deref().ok_or("Usage: workflow prove FILE.workflow.vitrifi --base REF --out FILE.proof.json; workflow proof-check FILE.proof.json [--base REF] [--record]")?;
     let options = java_options(args)?;
     let certificate = if command == "prove" {
         let base = args
@@ -409,6 +421,14 @@ fn execute_proof(args: &Args, root: &Path, command: &str) -> Result<u8, String> 
         )?;
         certificate
     };
+    if command == "prove" || args.record {
+        assurance::record_proof(
+            root,
+            args.out.as_deref().unwrap_or_else(|| Path::new(file)),
+            &certificate,
+            &options,
+        )?;
+    }
     let mut laws = std::collections::BTreeMap::<String, usize>::new();
     for step in certificate
         .before_steps
@@ -673,6 +693,9 @@ fn execute_targets(args: &Args, root: &Path, paths: &[PathBuf]) -> Result<u8, St
                 Some(&context),
                 automatic.then_some(discovered.as_slice()),
             )?;
+            if set.current(root) {
+                assurance::record_execution(root, &verified)?;
+            }
             verified["conformance"] = json!(conformance);
             result = verified;
         }
@@ -687,6 +710,9 @@ fn execute_targets(args: &Args, root: &Path, paths: &[PathBuf]) -> Result<u8, St
         if args.command == "verify" && result.get("workspace_revision").is_some() {
             evidence::save(root, "java-evidence.json", &result)?;
         }
+    }
+    if args.command == "conform" {
+        assurance::record(root, &set, &analysis, &result)?;
     }
     let passed = result["status"] == "passed";
     if passed && args.command == "compile" {
@@ -788,6 +814,9 @@ fn execute_java(args: &Args, root: &Path, expect_no_targets: bool) -> Result<u8,
             evidence::save(root, "java-evidence.json", &result)?;
         }
     }
+    if args.command == "generate" && !args.check_generated && result["status"] == "passed" {
+        assurance::record_views(root, &analysis)?;
+    }
     if args.command == "generate" && !targets::discover(root)?.is_empty() {
         result["target_conformance"] = json!("not_checked");
         result["target_hint"] = json!("Generation updates implementation facts. Run conform or check with explicit --target paths to check architecture targets.");
@@ -814,11 +843,16 @@ fn execute_java(args: &Args, root: &Path, expect_no_targets: bool) -> Result<u8,
 }
 
 fn execute(args: &Args) -> Result<u8, String> {
+    if args.record
+        && !(args.command == "workflow" && args.entry.as_deref() == Some(Path::new("proof-check")))
+    {
+        return Err("--record requires workflow proof-check".into());
+    }
     if args.command == "help" {
         print!("{HELP}");
         println!("{TOOLS}");
         println!("\nGenerated Java/Spring workflow (JDK 21+):\n  generate   Derive feature-local .vitrifi files from annotated Java source\n  generate --check  Check generated snapshots without writing\n  check/inspect/review/verify --java  Analyze implementation-derived facts\n\n  --java-analyzer JAR   Or VITRIFI_JAVA_ANALYZER\n  --classpath-file FILE   Defaults to target/vitrifi-classpath.txt inside --root\n  --source-root DIR       Defaults to src/main/java inside --root\n  verify --java -- COMMAND...  Explicit instrumented test command\n  --timeout SECONDS       Verification limit; defaults to 120\n\nGenerated .vitrifi snapshots automatically select Java analysis.\n");
-        println!("Executable workflow pilot:\n  workflow lint|build|check|verify [FILE.workflow.vitrifi] --root DIR\n  build validates Java actions before emitting Spring services.\n  verify accepts -- COMMAND... for instrumented scenarios.\n  workflow prove FILE --base REF --out FILE.proof.json\n  workflow proof-check FILE.proof.json [--base REF]\n");
+        println!("Executable workflow pilot:\n  workflow lint|build|check|verify [FILE.workflow.vitrifi] --root DIR\n  build validates Java actions before emitting Spring services.\n  verify accepts -- COMMAND... for instrumented scenarios.\n  workflow prove FILE --base REF --out FILE.proof.json\n  workflow proof-check FILE.proof.json [--base REF] [--record]\n");
         println!("Authored architecture targets:\n  lint --target FILE      Check a .target.vitrifi without Java or implementation\n  conform --target FILE   Compare authored constraints to source facts\n  verify --target FILE -- COMMAND...  Check conformance and target-linked evidence\n  --target FILE           Repeat to check several feature-local targets\n\ncheck, inspect, compile, verify and evidence discover .target.vitrifi files by default.\nUse explicit --target paths in CI so deleting a target cannot remove its obligations.\n");
         return Ok(0);
     }
@@ -1134,10 +1168,12 @@ const TOOLS: &str = r#"Working with an existing repository:
   scan | languages | doctor     Inspect implementation coverage and prerequisites
   draft [PATH] | setup [--hooks]  Start with reviewed ownership and agent guidance
   skill list|show|install|uninstall [--dry-run]  Manage agent instructions
+  hook list|install|uninstall [--dry-run]      Manage local checks
   impact FILE                   Trace declared callers, checks and effect sites
   map | contract FILE | vet     Inspect architecture before editing
   decisions [ID] | why FILE | assurance    Review intent and evidence limits
-  diff --base REF | history [FILE]  Review spec changes
+  diff --base REF [--fail-on widening|breaking|any]  Review spec changes
+  history [FILE]              Inspect committed architecture changes
   pin [--check | --accept]      Compare or explicitly accept the spec lock
   check --strict --base REF     Reject unapproved changes (exit 3)
   check --pinned                Require the lock even when absent
@@ -1145,6 +1181,7 @@ const TOOLS: &str = r#"Working with an existing repository:
   --format json|text|sarif|github|markdown|junit
   --baseline FILE [--update-baseline]  Track existing static findings
   report [--out FILE] | serve [--port PORT]  Browse a local architecture report
+  --base REF --feature NAME   Include review changes or focus a feature
   trace FILE --target FILE      Evaluate recorded observations, not proof
   mcp | lsp                     Read-only tools over stdio
   doc [TOPIC]                   Read the bundled reference offline
@@ -1169,8 +1206,14 @@ fn tools(args: &Args, root: &Path) -> Result<Option<u8>, String> {
     if args.accept && (cmd != "pin" || args.check_generated || base.is_some()) {
         return Err("Use pin --accept without --check or --base".into());
     }
-    if args.dry_run && cmd != "skill" {
-        return Err("--dry-run requires skill".into());
+    if args.dry_run && !matches!(cmd, "skill" | "hook") {
+        return Err("--dry-run requires skill or hook".into());
+    }
+    if args.fail_on.is_some() && cmd != "diff" {
+        return Err("--fail-on requires diff".into());
+    }
+    if args.feature.is_some() && !matches!(cmd, "serve" | "report") {
+        return Err("--feature requires serve or report".into());
     }
     if args.hooks && cmd != "setup" || args.port.is_some() && cmd != "serve" {
         return Err("--hooks requires setup; --port requires serve".into());
@@ -1236,6 +1279,7 @@ fn tools(args: &Args, root: &Path) -> Result<Option<u8>, String> {
     if !matches!(
         cmd,
         "skill"
+            | "hook"
             | "why"
             | "impact"
             | "scan"
@@ -1269,6 +1313,7 @@ fn tools(args: &Args, root: &Path) -> Result<Option<u8>, String> {
                 "impact"
                     | "why"
                     | "skill"
+                    | "hook"
                     | "contract"
                     | "decisions"
                     | "draft"
@@ -1282,6 +1327,7 @@ fn tools(args: &Args, root: &Path) -> Result<Option<u8>, String> {
     }
     let code = match cmd {
         "impact" => impact::run(root, entry, args.json)?,
+        "hook" => onboard::hook(root, entry, args.dry_run, args.json)?,
         "skill" => onboard::skill(root, entry, args.dry_run, args.json)?,
         "scan" | "languages" | "doctor" | "draft" | "setup" => {
             onboard::run(cmd, root, entry, args.hooks, args.json)?
@@ -1294,10 +1340,16 @@ fn tools(args: &Args, root: &Path) -> Result<Option<u8>, String> {
             entry,
             base,
             args.json,
+            args.fail_on.as_deref(),
         )?,
-        "report" | "serve" => {
-            workbench::run(cmd, root, args.out.as_deref(), args.port.unwrap_or(7878))?
-        }
+        "report" | "serve" => workbench::run(
+            cmd,
+            root,
+            args.out.as_deref(),
+            args.port.unwrap_or(7878),
+            base,
+            args.feature.as_deref(),
+        )?,
         "mcp" | "lsp" => protocols::run(cmd, root)?,
         "trace" => trace::run(root, entry, &args.targets, args.json)?,
         "doc" => reference(entry, args.json)?,
@@ -1306,10 +1358,11 @@ fn tools(args: &Args, root: &Path) -> Result<Option<u8>, String> {
     Ok(Some(code))
 }
 
-fn reference(entry: Option<&Path>, json: bool) -> Result<u8, String> {
+fn topics() -> &'static [(&'static str, &'static str)] {
     macro_rules! topics { ($($topic:literal),*) => { [$(($topic, include_str!(concat!("../docs/",$topic,".md")))),*] }; }
-    let pages = topics!(
+    &topics!(
         "architecture",
+        "assurance",
         "language",
         "reading-vitrifi",
         "targets",
@@ -1318,17 +1371,29 @@ fn reference(entry: Option<&Path>, json: bool) -> Result<u8, String> {
         "proof-certificates",
         "map-and-contract",
         "native-languages",
+        "python",
+        "typescript",
+        "rust",
+        "go",
+        "cpp",
+        "managed",
+        "sql",
         "decisions",
         "effects",
         "trace",
         "trust",
         "workbench",
         "protocols",
+        "mcp",
+        "lsp",
         "onboarding",
         "impact",
         "ci",
         "polyglot"
-    );
+    )
+}
+fn reference(entry: Option<&Path>, json: bool) -> Result<u8, String> {
+    let pages = topics();
     if let Some(entry) = entry {
         let (topic, body) = pages
             .iter()

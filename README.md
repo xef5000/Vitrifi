@@ -26,12 +26,24 @@ vitrifi check --root examples/polyglot
 vitrifi report --root examples/checkout > checkout-review.html
 ```
 
-`impact` traces a persistence edit back to callers, their requirements and the checks those claims depend on. `assurance` distinguishes missing, stale and failed observations from passing checks. Neither a declaration nor a generated view proves runtime behavior.
+`impact` traces a persistence edit back to callers, their requirements and the checks those claims depend on. [`assurance`](docs/assurance.md) distinguishes missing, stale and failed observations from passing checks. Neither a declaration nor a generated view proves runtime behavior.
 
 - **Adopt:** [scan, draft, setup and agent skills](docs/onboarding.md), [12 syntax adapters](docs/native-languages.md), [native target walkthrough](docs/polyglot.md).
 - **Before editing:** [map and contract](docs/map-and-contract.md), [impact](docs/impact.md), [decision rationale](docs/decisions.md), [candidate effects](docs/effects.md).
 - **Review:** [diff, history and pinning](docs/trust.md), [CI and SARIF](docs/ci.md), [interactive local reports](docs/workbench.md).
-- **Integrate:** [MCP and LSP](docs/protocols.md), [observational traces](docs/trace.md). Run `vitrifi doc` for offline guides.
+- **Integrate:** [MCP tools](docs/mcp.md), [LSP navigation](docs/lsp.md), [observational traces](docs/trace.md). Run `vitrifi doc` for offline guides.
+
+## Follow a native change
+
+```sh
+vitrifi conform --root examples/polyglot
+vitrifi assurance --root examples/polyglot --json
+vitrifi serve --root examples/polyglot --feature Checkout --base HEAD
+```
+
+In `examples/polyglot/store.py`, change `SELECT id FROM orders` to `DELETE FROM orders`. Rerun `conform` and inspect the failing write via `preview → load`. Restore the query and rerun `conform` before relying on the receipt. The [workbench](docs/workbench.md) refreshes on demand without running project checks; `--base` needs Git history. In CI, `diff --base origin/main --fail-on widening` flags relaxed permissions independently of source conformance.
+
+See the resolver guides for [Python](docs/python.md), [JS/TS](docs/typescript.md), [Go](docs/go.md), [Rust](docs/rust.md), [C/C++](docs/cpp.md) and [C#/Kotlin](docs/managed.md). These are lexical candidates, not compiler attribution. [SQL examples](docs/sql.md) distinguish shared Java behavior from native extensions.
 
 ## Java/Spring: design, conform, generate, verify
 
@@ -154,7 +166,7 @@ JSON here is compiler output, not the authored language or source of truth. Use 
 
 - Parsing, declaration names, imports, export visibility, and reference kinds.
 - Nominal feature types and the arity of `List<T>`, `Option<T>`, and `Result<T, E>`.
-- Host binding existence using Tree-sitter syntax parsers for all five languages.
+- Host binding existence using Tree-sitter syntax parsers for all twelve languages.
 - Consistency of declared calls and resource effects.
 - Permitted dependencies between declared file boundaries for resolved host imports.
 - Explicit behavioral check commands, invoked only by `verify`.
@@ -167,7 +179,7 @@ The Python checkout path has seven acceptance checks. The JavaScript/TypeScript 
 
 The feature file has a small, explicit vocabulary: types, operations, requirements, resources, effects, calls, boundaries, and checks. Its compiler can reject invalid relationships without executing arbitrary feature-file code. Imports support separate ownership and reusable interfaces across a repository.
 
-Rust is the compiler implementation language. `.target.vitrifi` holds independent architecture constraints for Java/Spring; generated `.vitrifi` files show implementation facts. The earlier adapters retain the original authored `.vitrifi` language. The host application keeps its own language and toolchain.
+Rust is the compiler implementation language. `.target.vitrifi` holds independent architecture constraints for Java/Spring and native adapters; generated `.vitrifi` files show implementation facts. The earlier adapters retain the original authored `.vitrifi` language. The host application keeps its own language and toolchain.
 
 Distributed modules establish a path toward incremental analysis; they are not a claim of unlimited scale. The prototype loads an entry's transitive feature imports, or discovers all modules for a repository-wide check. Large-repository performance and incremental caches need separate measurement and work.
 

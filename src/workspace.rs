@@ -296,7 +296,9 @@ pub fn snapshot(root: &Path, entry: Option<&Path>) -> Result<Value, String> {
         workspace.unknown(".", "NO_CONTRACT", "No authored architecture found");
     }
     workspace.assess(&root);
-    Ok(json!(workspace))
+    let mut report = json!(workspace);
+    report["ladder"] = crate::assurance::ladder(&root, &files, &report);
+    Ok(report)
 }
 
 pub fn run(command: &str, root: &Path, entry: Option<&Path>, json: bool) -> Result<u8, String> {

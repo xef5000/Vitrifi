@@ -86,16 +86,17 @@ pub fn report(root: &Path, entry: &Path) -> Result<Value, String> {
     }
     let language = host::language_for(&path);
     let sites = match language {
-        Some(lang @ ("python" | "javascript" | "typescript" | "go" | "rust")) => {
-            Some(effects::analyze(
-                if path.to_ascii_lowercase().ends_with(".tsx") {
-                    "tsx"
-                } else {
-                    lang
-                },
-                &compiler::read_inside(&root, &path)?,
-            ))
-        }
+        Some(
+            lang @ ("python" | "javascript" | "typescript" | "go" | "rust" | "c" | "cpp" | "csharp"
+            | "kotlin"),
+        ) => Some(effects::analyze(
+            if path.to_ascii_lowercase().ends_with(".tsx") {
+                "tsx"
+            } else {
+                lang
+            },
+            &compiler::read_inside(&root, &path)?,
+        )),
         _ => None,
     };
     Ok(

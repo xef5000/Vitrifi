@@ -29,3 +29,16 @@ ul { padding-left: 1.2rem; margin: .3rem 0; }
   details > dl { display: grid; grid-template-columns: 10rem 1fr; gap: .5rem; }
   details > dl > dt { margin: 0; }
 }
+#cards { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
+article { padding: 1rem; border: 1px solid #bdcbcc; border-radius: .55rem; background: white; }
+article h3 { margin: 0; }
+article p, #review { margin: .6rem 0; }
+article button, #review button, #links button { padding: .35rem .55rem; margin: .2rem; font-size: .9rem; overflow-wrap: anywhere; }
+#freshness, .gap { color: #923e00; font-weight: 650; }
+#links { padding-bottom: 1rem; }
+.edge { display: grid; grid-template-columns: 1fr minmax(6rem, .65fr) 1fr; align-items: center; }
+.edge button { min-width: 0; }
+.edge button:nth-child(2) { color: #075f58; background: #eef7f6; border: none; border-bottom: 2px solid; border-radius: 0; }
+.edge button:nth-child(2):hover { background: #cfe6e3; }
+#links button[aria-pressed=true] { background: #303c52; }
+#graph summary { color: #075f58; }

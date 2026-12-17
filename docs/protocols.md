@@ -17,7 +17,7 @@ Example stdio client configuration (replace the paths):
 }
 ```
 
-Send one UTF-8 JSON object per line. After `initialize` and `notifications/initialized`, use `tools/list` to discover the three tools. `ping` is supported. Example calls:
+Send one UTF-8 JSON object per line. After `initialize` and `notifications/initialized`, use `tools/list` to discover the [eight tools](mcp.md), including assurance, decisions, semantic diff, documentation and vet. `ping` is supported. Example calls:
 
 ```jsonl
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vitrifi_map","arguments":{}}}
@@ -29,7 +29,7 @@ Try these with `--root examples/checkout`. All three return JSON as `result.cont
 
 ## Language server
 
-Configure your LSP client to launch `vitrifi lsp --root /absolute/path/to/project` for `*.vitrifi`. Use standard `Content-Length` framing (UTF-8 byte count and CRLF headers), `initialize`/`initialized`, then `shutdown`/`exit` to finish. The server advertises full-document synchronization. `textDocument/didOpen` and `textDocument/didChange` publish parser diagnostics for the supplied text, including unsaved edits, with UTF-16 positions. Closing the document clears diagnostics. The suffix selects the authored feature, `.target.vitrifi`, `.workflow.vitrifi` or `.decision.vitrifi` parser.
+Configure your LSP client to launch `vitrifi lsp --root /absolute/path/to/project` for `*.vitrifi`. Use standard `Content-Length` framing (UTF-8 byte count and CRLF headers), `initialize`/`initialized`, then `shutdown`/`exit` to finish. The server advertises full-document synchronization, [hover and definition navigation](lsp.md). `textDocument/didOpen` and `textDocument/didChange` publish parser diagnostics for the supplied text, including unsaved edits, with UTF-16 positions. Closing the document clears diagnostics. The suffix selects the authored feature, `.target.vitrifi`, `.workflow.vitrifi` or `.decision.vitrifi` parser.
 
 Custom requests `vitrifi/map` (no parameters), `vitrifi/contract` and `vitrifi/impact` (both accept `{"path":"discounts.vitrifi"}`) return the corresponding JSON reports directly. Like MCP they read fresh **on-disk** state, not unsaved buffers. Buffer diagnostics do not link imports, run conformance checks or validate evidence. Run the CLI separately for those checks.
 

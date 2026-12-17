@@ -66,7 +66,11 @@ rerun `conform`. The report identifies a forbidden write through
   The header parser handles simple declarations, not type inference, aliases,
   complex destructuring, defaults or arbitrary nested language syntax.
 - **Effects** are upper bounds. The `table` field names the literal resource
-  identity: a normalized SQL table, path, URL or topic. Native `read`/`write`
+  identity for SQL and legacy contracts. For other resources prefer explicit
+  kinds: `resource Audit file "audit.log";`, `resource Prices url "https://prices.test";`,
+  `resource Updates topic "updates";` or `resource Worker process "worker";`.
+  An effect or policy must match the declared kind. The JSON `table` property
+  still holds the literal identity for compatibility; `kind` distinguishes it. Native `read`/`write`
   are aliases for `db.read`/`db.write`. The [bounded catalog](effects.md)
   also recognizes `fs.read`, `fs.write`, `http.request`, `message.publish`
   and `process.spawn`. Missing or dynamic resources, including unreported
@@ -76,8 +80,8 @@ rerun `conform`. The report identifies a forbidden write through
 - **Scope** is the selected languages' repository inventory (including both
   JS/TS or C/C++ when either is selected). Calls use unique lexical candidates
   in the same file or resolved local imports, not runtime dispatch. The effect
-  adapter matches call spellings and source line ranges. Aliases, same-line
-  or nested declarations, macros, dynamic exports, implicit execution and
+  adapter matches call spellings and exact AST positions. Aliases, macros,
+  dynamic exports, implicit execution and
   library behavior may be missed or misattributed. Not every language has an
   effect catalog. Unresolved recorded calls produce `incomplete`; a known
   violation produces `failed` even when other calls are unresolved.

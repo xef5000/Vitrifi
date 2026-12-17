@@ -2,14 +2,21 @@
 
 ```sh
 vitrifi report --root examples/checkout --out ../architecture.html
-vitrifi report --root examples/checkout > review.html
-vitrifi serve --root examples/checkout --port 7878
+vitrifi report --root examples/checkout --feature Checkout.Discounts > review.html
+vitrifi serve --root examples/checkout --port 7878 --base HEAD
 ```
 
-The first command writes `examples/architecture.html` (relative paths resolve under `--root`; existing files are replaced). Keep reports outside the selected workspace or in an ignored directory: adding a nonignored file immediately makes previously recorded evidence stale. Without `--out`, the HTML goes to stdout. Open it directly in a modern browser. Styles, script and the entire workspace snapshot are embedded; there are no network dependencies. Treat the file like project data, even when only one feature is visible. Without JavaScript, expand **Full workspace snapshot** to read the JSON.
+`report` writes deterministic, self-contained HTML to stdout or `--out` (relative to `--root`; replaces an existing file). Keep reports outside the workspace or in an ignored directory: adding a nonignored file can make recorded evidence stale. Open the HTML directly in a modern browser. No network or server is required. Without JavaScript, expand **Full workspace snapshot** for the JSON.
 
-`serve` prints a loopback URL. Open that exact URL; `--port 0` chooses an available port. Only `GET /` serves the startup snapshot, never source files. Restart after edits; stop with Ctrl+C. This is a single-client preview, not an authenticated service. Other local users can access it. Do not forward the port.
+`serve` prints a loopback URL. Open that exact address; `--port 0` chooses an available port. Stop with Ctrl+C. Only `GET /` and `GET /snapshot.json` with the printed Host are accepted; neither serves arbitrary files. The tab requests a fresh snapshot three seconds after each poll, preserving the feature, search, section and graph node. A failed refresh leaves the last view visible with a warning; retries are automatic. A disappeared feature stays selected as absent until it returns or you reset. The single-client server scans on demand, shares results for one second, and limits headers to 16 KiB and live JSON to 16 MiB. Large analyses, especially Git comparisons, can delay refreshes. This is not an authenticated service: other local users can access it. Do not forward the port.
 
-Search for `applyCoupon` and expand its feature to inspect declared effects. Select **Relationships** to inspect matching edges and their provenance. Use **Find** on an endpoint to search across all sections again. **Reset** clears both filters. All controls work by keyboard; press Enter or Space on a row to expand it.
+Both commands support `--feature NAME` (an exact initial selection, not redaction) and `--base REF` (structural comparison against the Git merge base; requires local history). The full workspace, including comparison details, is present even with a filter. Treat it like project data.
 
-Select **Claims** and expand a requirement to compare its status with the checks that cover it. Missing or stale evidence is not a pass. Check **Diagnostics**, **Unknowns**, **Risks** and **Limitations** alongside **Assurance** and **Evidence**. An absent relationship is not proof of isolation. The workbench displays recorded information; it does not run verification commands or establish that the architecture passes. A successful report exit means the report was generated, not that checks passed.
+## Reviewing a feature
+
+1. Choose a feature to scope the cards, graph and records. The workspace status remains global. **Search records** and **Show** narrow the record list. **Reset** clears all filters. Press Enter or Space to expand a row.
+2. **Ladder** opens the underlying assurance rows, including provenance, evidence freshness, limits and suggested next steps. **Evidence gaps** lists declared-only, non-passing or stale ladder claims alongside non-passing runtime summaries and workspace evidence records. Decisions are rationale, not verification claims. Workspace-wide records and limitations remain visible for context. Compare **Claims**, **Diagnostics**, **Unknowns** and **Risks** before drawing conclusions.
+3. Expand **Architecture graph**. Choose an endpoint to inspect its neighbors or an arrow for the underlying relationship and location. **Find** searches across all features and sections. Absence of a link does not establish isolation.
+4. **Decision rationale** shows the context, decision, consequences and recorded alternatives. With `--base`, open **Changes & review hints** for declaration changes, severity, before/after values and hints. Reset to include removed features and changes outside the current feature's paths. Hints describe declared changes, not reachable runtime capabilities.
+
+The workbench reads local data; it never runs verification commands. Missing or stale evidence is not a pass. A successful report exit means the report was generated, not that checks passed.

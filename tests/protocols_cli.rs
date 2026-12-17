@@ -78,8 +78,21 @@ fn mcp_exposes_only_read_only_workspace_tools() {
     assert_eq!(replies[0]["id"], "init");
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
-    assert!(tools.iter().any(|t| t["name"] == "vitrifi_impact"));
+    for name in [
+        "map",
+        "contract",
+        "impact",
+        "assurance",
+        "decisions",
+        "diff",
+        "doc",
+        "vet",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == format!("vitrifi_{name}")),
+            "{name}"
+        );
+    }
     assert!(tools
         .iter()
         .all(|t| t["annotations"]["readOnlyHint"] == true));

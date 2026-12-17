@@ -1,5 +1,14 @@
 //! A closed grammar: never infer a read from an SQL prefix alone.
 
+/// Return the operation and normalized table for one literal statement.
+/// Unsupported input yields `db.unknown` without SQL or parameter data.
+pub fn classify_sql(sql: &str) -> (String, Option<String>) {
+    match classify(sql) {
+        Some((operation, table)) => (operation.to_owned(), Some(table)),
+        None => ("db.unknown".to_owned(), None),
+    }
+}
+
 pub(super) fn classify(sql: &str) -> Option<(&'static str, String)> {
     let sql = sql.trim();
     let sql = sql.strip_suffix(';').unwrap_or(sql);
@@ -126,16 +135,20 @@ impl<'a> Parser<'a> {
     }
 
     fn scalar(&mut self) -> Option<()> {
-        if ["?", "%s", "true", "false", "null"]
-            .iter()
-            .any(|s| self.take(s))
-        {
+        if ["%s", "true", "false", "null"].iter().any(|s| self.take(s)) {
             return Some(());
         }
-        if self.take(":") {
-            return self.word().map(|_| ());
-        }
-        if self.take("$") {
+        let pyformat = self.take("%(");
+        if pyformat || self.take(":") {
+            (!self.0.starts_with(char::is_whitespace)).then_some(())?;
+            self.word()?;
+            if pyformat {
+                self.0 = self.0.strip_prefix(")s")?;
+            }
+        } else if self.take("?") {
+            // SQLite also supports numbered positional parameters.
+            self.0 = self.0.trim_start_matches(|c: char| c.is_ascii_digit());
+        } else if self.take("$") {
             self.digits()?;
         } else {
             self.0 = self.0.trim_start();
@@ -143,7 +156,8 @@ impl<'a> Parser<'a> {
                 self.take("+");
             }
             self.digits()?;
-            if self.take(".") {
+            if let Some(fraction) = self.0.strip_prefix('.') {
+                self.0 = fraction;
                 self.digits()?;
             }
         }

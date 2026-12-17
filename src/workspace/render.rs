@@ -75,7 +75,29 @@ pub(super) fn print(command: &str, v: &Value) {
             text(&a["proof_status"])
         );
     }
+    if matches!(command, "assurance" | "contract" | "map") {
+        for row in rows(&v["ladder"])
+            .filter(|row| command == "assurance" || text(&row["kind"]).starts_with("policy:"))
+        {
+            println!(
+                "[{}] {}: {} — {}",
+                text(&row["level"]),
+                text(&row["id"]),
+                text(&row["status"]),
+                text(&row["provenance"])
+            );
+        }
+    }
     if command == "assurance" {
+        let mut declared = rows(&v["ladder"])
+            .filter(|row| row["level"] == "declared")
+            .peekable();
+        if declared.peek().is_some() {
+            println!("Unproven obligations:");
+            for row in declared {
+                println!("  {}: {}", text(&row["id"]), text(&row["next"]));
+            }
+        }
         for claim in rows(&v["claims"]) {
             println!(
                 "{}: {} — {}",

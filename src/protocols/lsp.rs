@@ -1,11 +1,21 @@
+mod buffers;
+mod navigation;
+mod tokens;
+
 use super::{Query, Reply, INVALID_PARAMS, METHOD_NOT_FOUND};
+use buffers::{Buffers, Workspace};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{cell::RefCell, path::Path};
 use vitrifi::{model::Diagnostic, parser, target, workflow};
 
+// The stdio dispatcher runs one session per thread. Reset at initialization
+// so successive sessions never inherit another client's open documents.
+thread_local! { static OPEN: RefCell<Buffers> = const { RefCell::new(Buffers::new()) }; }
+
 pub(super) fn initialize() -> Value {
+    OPEN.with_borrow_mut(Buffers::clear);
     json!({
-        "capabilities":{"textDocumentSync":{"openClose":true,"change":1},"positionEncoding":"utf-16"},
+        "capabilities":{"textDocumentSync":{"openClose":true,"change":1},"positionEncoding":"utf-16","hoverProvider":true,"definitionProvider":true},
         "serverInfo":{"name":"vitrifi","version":env!("CARGO_PKG_VERSION")}
     })
 }
@@ -13,6 +23,28 @@ pub(super) fn initialize() -> Value {
 pub(super) fn request(root: &Path, method: &str, params: &Value) -> Reply {
     let path = || params["path"].as_str().ok_or(INVALID_PARAMS);
     let query = match method {
+        "textDocument/hover" | "textDocument/definition" => {
+            let uri = params["textDocument"]["uri"]
+                .as_str()
+                .ok_or(INVALID_PARAMS)?;
+            let coordinate = |key: &str| {
+                params["position"][key]
+                    .as_u64()
+                    .filter(|n| *n <= i32::MAX as u64)
+                    .map(|n| n as usize)
+                    .ok_or(INVALID_PARAMS)
+            };
+            let point = (coordinate("line")?, coordinate("character")?);
+            return Ok(OPEN.with_borrow(|buffers| {
+                navigation::lookup(
+                    &Workspace { root, buffers },
+                    uri,
+                    point,
+                    method == "textDocument/hover",
+                )
+                .unwrap_or(Value::Null)
+            }));
+        }
         "vitrifi/map" => Query::Map,
         "vitrifi/contract" => Query::Contract(path()?),
         "vitrifi/impact" => Query::Impact(path()?),
@@ -26,15 +58,8 @@ pub(super) fn request(root: &Path, method: &str, params: &Value) -> Reply {
 pub(super) fn notification(root: &Path, method: &str, params: &Value) -> Option<Value> {
     let doc = &params["textDocument"];
     let uri = doc["uri"].as_str()?;
-    let path = uri.split(['?', '#']).next()?;
-    if !path.ends_with(".vitrifi") {
-        return None;
-    }
-    let path = path
-        .strip_prefix("file://")
-        .and_then(|file| Path::new(file).strip_prefix(root).ok())
-        .and_then(Path::to_str)
-        .unwrap_or(path);
+    let relative = buffers::relative(root, uri);
+    let path = relative.as_deref().unwrap_or(uri.split(['?', '#']).next()?);
     let source = match method {
         "textDocument/didOpen" => Some(doc["text"].as_str()?),
         "textDocument/didChange" => {
@@ -47,6 +72,21 @@ pub(super) fn notification(root: &Path, method: &str, params: &Value) -> Option<
         "textDocument/didClose" => None,
         _ => return None,
     };
+    if let Some(file) = &relative {
+        if file.ends_with(".vitrifi") || vitrifi::host::language_for(file).is_some() {
+            OPEN.with_borrow_mut(|buffers| match source {
+                Some(text) => {
+                    buffers.insert(file.clone(), text.to_owned());
+                }
+                None => {
+                    buffers.remove(file);
+                }
+            });
+        }
+    }
+    if !path.ends_with(".vitrifi") {
+        return None;
+    }
     let diagnostics = source
         .map(|text| diagnostics(path, text))
         .unwrap_or_default();

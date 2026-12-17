@@ -24,9 +24,15 @@ pub struct TargetFeature {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetResource {
+    #[serde(default = "table_kind")]
+    pub kind: String,
     pub name: String,
     pub table: String,
     pub location: Location,
+}
+
+fn table_kind() -> String {
+    "table".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,10 +474,17 @@ impl Parser {
                 }
                 "resource" => {
                     let name = self.word()?;
-                    self.keyword("table")?;
+                    let kind = self.word()?;
+                    if !matches!(
+                        kind.as_str(),
+                        "table" | "file" | "url" | "topic" | "process"
+                    ) {
+                        return Err(self.error("Expected table, file, url, topic or process"));
+                    }
                     let table = self.string()?;
                     self.punct(';')?;
                     resources.push(TargetResource {
+                        kind,
                         name,
                         table,
                         location: at,
@@ -813,7 +826,7 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
             ));
         }
         let mut names = BTreeSet::new();
-        let mut resources = BTreeSet::new();
+        let mut resources = BTreeMap::new();
         let mut boundary_names = BTreeSet::new();
         let mut tables = BTreeSet::new();
         for class in &target.covers {
@@ -853,7 +866,14 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
                     &resource.location,
                 ));
             }
-            resources.insert(&resource.name);
+            resources.insert(&resource.name, resource.kind.as_str());
+            if java && resource.kind != "table" {
+                errors.push(diagnostic(
+                    "TARGET_RESOURCE",
+                    "Java targets require table resources",
+                    &resource.location,
+                ));
+            }
             let table = if java {
                 resource.table.trim().to_ascii_lowercase()
             } else {
@@ -872,6 +892,11 @@ pub fn lint(targets: &[TargetFeature]) -> Vec<Diagnostic> {
                     &resource.location,
                 ));
             }
+            let table = if resource.kind == "table" {
+                table
+            } else {
+                format!("{}:{table}", resource.kind)
+            };
             if !tables.insert(table.clone()) {
                 errors.push(diagnostic(
                     "TARGET_RESOURCE",
@@ -1096,7 +1121,7 @@ fn valid_path(path: &str) -> bool {
 fn validate_effect(
     java: bool,
     effect: &ResourceEffect,
-    resources: &BTreeSet<&String>,
+    resources: &BTreeMap<&String, &str>,
     at: &Location,
     errors: &mut Vec<Diagnostic>,
 ) {
@@ -1127,7 +1152,23 @@ fn validate_effect(
             at,
         ));
     }
-    if !resources.contains(&effect.resource) {
+    if let Some(kind) = resources.get(&effect.resource) {
+        let expected = match *kind {
+            "file" => "fs.",
+            "url" => "http.",
+            "topic" => "message.",
+            "process" => "process.",
+            // Original native targets used `table` for every literal identity.
+            _ => "",
+        };
+        if !effect.action.starts_with(expected) {
+            errors.push(diagnostic(
+                "TARGET_RESOURCE",
+                format!("{} cannot address a {kind} resource", effect.action),
+                at,
+            ));
+        }
+    } else {
         errors.push(diagnostic(
             "TARGET_RESOURCE",
             format!("Unknown target resource {}", effect.resource),
@@ -1892,6 +1933,7 @@ target feature Checkout.Discounts {
             let mut target = target();
             target.resources[0].table = table.into();
             target.resources.push(TargetResource {
+                kind: table_kind(),
                 name: "CartWrites".into(),
                 table: alias.into(),
                 location: target.location.clone(),
@@ -1938,6 +1980,7 @@ target feature Checkout.Discounts {
         let mut target = target();
         target.resources[0].table = "public.carts".into();
         target.resources.push(TargetResource {
+            kind: table_kind(),
             name: "ArchivedCarts".into(),
             table: "archive.carts".into(),
             location: target.location.clone(),

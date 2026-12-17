@@ -38,6 +38,8 @@ jobs:
           ./target/debug/vitrifi trace sample.trace.json --root examples/runtime-trace --target Checkout.target.vitrifi --json
       - name: Check Java and Spring runtime
         run: mvn --batch-mode --no-transfer-progress install
+      - name: Compare native and Java SQL classifiers
+        run: python3 scripts/test-sql-parity.py
       - name: Check authored architecture target
         run: |
           ./target/debug/vitrifi lint --root examples/spring-checkout --target src/main/java/dev/vitrifi/example/checkout/Checkout.Discounts.target.vitrifi

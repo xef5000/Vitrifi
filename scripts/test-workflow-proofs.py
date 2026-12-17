@@ -126,6 +126,12 @@ def main():
         assert not any(str(root) in key for key in certificate["context"]["files"])
         prove("reproduced.proof.json")
         assert (app / "reproduced.proof.json").read_bytes() == (app / "refactor.proof.json").read_bytes()
+        receipt, = (app / ".vitrifi").glob("proof-check-*.json")
+        recorded = receipt.read_bytes()
+        check()
+        assert receipt.read_bytes() == recorded, "proof-check must be read-only by default"
+        check(extra=("--record",))
+        assert json.loads(receipt.read_bytes())["path"] == "refactor.proof.json"
         prove(error="PROOF_OUTPUT_EXISTS")
         print("PASS: flat-to-nested checkout produces a replayable certificate with unchanged effectful Java leaves", flush=True)
 

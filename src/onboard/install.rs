@@ -9,13 +9,33 @@ use tempfile::NamedTempFile;
 pub const SKILL: &str = ".agents/skills/vitrifi/SKILL.md";
 pub const CONTENT: &str = include_str!("skill.md");
 pub const HOOK: &str = ".git/hooks/pre-commit";
-const SCRIPT: &str =
+pub const SCRIPT: &str =
     "#!/bin/sh\n# Vitrifi: check the working tree, not just staged changes.\nexec vitrifi vet\n";
 
 fn hook_directory(root: &Path) -> Result<(), String> {
     let git = root.join(".git");
     if !git.is_dir() || git.is_symlink() {
-        return Err("--hooks requires a Git repository root with a local .git directory".into());
+        return Err("Managed hooks require a Git root with a local .git directory; in linked worktrees configure `vitrifi vet` manually".into());
+    }
+    let config = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "config",
+            "--get",
+            "core.hooksPath",
+        ])
+        .output()
+        .map_err(|e| format!("Cannot inspect Git configuration: {e}"))?;
+    if config.status.success() {
+        return Err(
+            "Custom core.hooksPath is configured; add `vitrifi vet` to your hook manager manually"
+                .into(),
+        );
+    }
+    if config.status.code() != Some(1) {
+        return Err("Cannot determine core.hooksPath; check Git configuration".into());
     }
     let path = Command::new("git")
         .current_dir(root)
@@ -104,16 +124,42 @@ pub fn setup(root: &Path, hooks: bool) -> Result<(Vec<&'static str>, Vec<&'stati
 }
 
 pub fn skill_state(root: &Path) -> Result<&'static str, String> {
-    if !exists(root, Path::new(SKILL))? {
+    state(root, SKILL, CONTENT)
+}
+
+pub fn hook_state(root: &Path) -> Result<&'static str, String> {
+    hook_directory(root)?;
+    state(root, HOOK, SCRIPT)
+}
+
+fn state(root: &Path, path: &str, template: &str) -> Result<&'static str, String> {
+    if !exists(root, Path::new(path))? {
         return Ok("absent");
     }
     let mut bytes = Vec::new();
-    fs::File::open(root.join(SKILL))
-        .and_then(|f| f.take(CONTENT.len() as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("Cannot inspect {SKILL}: {e}"))?;
-    Ok(if bytes == CONTENT.as_bytes() {
-        "installed"
-    } else {
-        "modified"
-    })
+    fs::File::open(root.join(path))
+        .and_then(|f| f.take(template.len() as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("Cannot inspect {path}: {e}"))?;
+    if bytes != template.as_bytes() {
+        return Ok("modified");
+    }
+    #[cfg(unix)]
+    if path == HOOK && !executable(&root.join(path)) {
+        return Ok("not executable");
+    }
+    Ok("installed")
+}
+
+pub fn executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    meta.is_file()
 }

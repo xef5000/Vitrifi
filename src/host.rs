@@ -258,6 +258,7 @@ fn declaration(node: Node, lang: &str, source: &str) -> Option<(String, usize, u
 
 fn call(node: Node, lang: &str, source: &str) -> Option<String> {
     let name = match (lang, node.kind()) {
+        ("rust", "macro_invocation") => format!("{}!", field(node, "macro", source)),
         ("python", "call") => field(node, "function", source).to_owned(),
         ("ruby", "call") => {
             let receiver = field(node, "receiver", source);
@@ -567,6 +568,14 @@ fn imports(root: Node, lang: &str, source: &str) -> Vec<HostImport> {
 }
 
 pub fn analyze(path: &str, source: &str) -> HostFile {
+    analyze_with_tree(path, source, &mut None)
+}
+
+pub(crate) fn analyze_with_tree(
+    path: &str,
+    source: &str,
+    parsed: &mut Option<tree_sitter::Tree>,
+) -> HostFile {
     let lang = language_for(path).unwrap_or("unknown");
     let mut result = HostFile {
         path: path.to_owned(),
@@ -755,10 +764,15 @@ pub fn analyze(path: &str, source: &str) -> HostFile {
                 line,
                 end_line: node.end_position().row + 1,
                 calls: Vec::new(),
+                call_sites: Vec::new(),
             });
         }
         if let (Some(index), Some(call)) = (owner, call(node, lang, source)) {
             result.symbols[index].calls.push(call);
+            let pos = node.start_position();
+            result.symbols[index]
+                .call_sites
+                .push((pos.row + 1, pos.column + 1));
         }
         for child in named(node).into_iter().rev() {
             stack.push((child, scope.clone(), owner));
@@ -782,6 +796,7 @@ pub fn analyze(path: &str, source: &str) -> HostFile {
             }
         }
     }
+    *parsed = Some(tree);
     result
 }
 

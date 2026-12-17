@@ -158,6 +158,7 @@ impl Workspace {
             item["public"] = json!(decl.public);
             match decl.body {
                 DeclBody::Operation { binding, .. } => {
+                    item["language"] = json!(binding.language);
                     if let Ok(path) = relative_path(&module.path, &binding.path) {
                         self.own(&feature, &path, &format!("binding:{}", decl.name));
                     }
@@ -238,8 +239,21 @@ impl Workspace {
                 feature.link(&op.name, "allows", boundary, &op.location, &mut self.edges);
             }
         }
-        feature.details = json!({"language":language,"covers":target.covers});
-        feature.operations = target.operations.iter().map(|v| json!(v)).collect();
+        let coverage: Vec<_> = target
+            .covers
+            .iter()
+            .map(|unit| json!({"language":language,"unit":unit}))
+            .collect();
+        feature.details = json!({"language":language,"covers":target.covers,"coverage":coverage});
+        feature.operations = target
+            .operations
+            .iter()
+            .map(|v| {
+                let mut op = json!(v);
+                op["language"] = json!(language);
+                op
+            })
+            .collect();
         feature.boundaries = target.boundaries.iter().map(|v| json!(v)).collect();
         feature.resources = target.resources.iter().map(|v| json!(v)).collect();
         self.features.push(feature);
@@ -268,7 +282,15 @@ impl Workspace {
             );
             feature.effects(&leaf.name, &leaf.effects, &leaf.location, &mut self.edges);
         }
-        feature.operations = workflow.operations.iter().map(|v| json!(v)).collect();
+        feature.operations = workflow
+            .operations
+            .iter()
+            .map(|v| {
+                let mut op = json!(v);
+                op["language"] = json!("java");
+                op
+            })
+            .collect();
         feature.resources = workflow.resources.iter().map(|v| json!(v)).collect();
         feature.details =
             json!({"emit":workflow.emit,"actions":workflow.actions,"leaves":workflow.leaves});

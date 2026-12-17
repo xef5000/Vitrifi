@@ -160,3 +160,111 @@ fn skill_never_overwrites_or_removes_a_modified_file() {
     cli(root, &["skill", "uninstall"], 2);
     assert_eq!(fs::read(&path).unwrap(), modified);
 }
+
+#[test]
+fn hook_preview_install_drift_and_removal_are_local() {
+    let dir = repo();
+    let root = dir.path();
+    let path = root.join(".git/hooks/pre-commit");
+    assert_eq!(
+        cli(root, &["hook", "list"], 0)["hooks"][0]["status"],
+        "absent"
+    );
+    assert_eq!(
+        cli(root, &["hook", "install", "--dry-run"], 0)["status"],
+        "would install"
+    );
+    assert!(!path.exists());
+    cli(root, &["hook", "install"], 0);
+    assert_eq!(cli(root, &["doctor"], 0)["hook_status"], "installed");
+    let original = fs::read(&path).unwrap();
+    cli(root, &["hook", "uninstall", "--dry-run"], 0);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    cli(root, &["hook", "uninstall"], 0);
+    cli(root, &["hook", "uninstall"], 0);
+    assert!(!path.exists());
+    assert!(!root.join(".agents").exists());
+    fs::write(&path, "custom").unwrap();
+    cli(root, &["hook", "install"], 0);
+    assert_eq!(cli(root, &["doctor"], 0)["hook_status"], "modified");
+    cli(root, &["hook", "uninstall", "--dry-run"], 2);
+    cli(root, &["hook", "uninstall"], 2);
+    assert_eq!(fs::read(&path).unwrap(), b"custom");
+    git(root, &["config", "core.hooksPath", ".custom"]);
+    assert_eq!(
+        cli(root, &["hook", "list"], 0)["hooks"][0]["status"],
+        "unavailable"
+    );
+    cli(root, &["hook", "install", "--dry-run"], 2);
+    cli(root, &["hook", "uninstall"], 2);
+    assert!(!root.join(".custom").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_detect_mode_drift_and_reject_symlinks() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = repo();
+    let root = dir.path();
+    let path = root.join(".git/hooks/pre-commit");
+    cli(root, &["setup", "--hooks"], 0);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(cli(root, &["doctor"], 0)["hook_status"], "not executable");
+    cli(root, &["hook", "uninstall"], 0);
+    symlink("missing", &path).unwrap();
+    assert_eq!(cli(root, &["doctor"], 0)["hook_status"], "unavailable");
+    cli(root, &["hook", "install"], 2);
+    cli(root, &["hook", "uninstall"], 2);
+    assert!(path.is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_probes_workflow_inputs_without_running_project_tools() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("src/main/java")).unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    for file in [
+        "pom.xml",
+        "src/main/java/Leaf.java",
+        "A.workflow.vitrifi",
+        "A.target.vitrifi",
+        "local.jar",
+    ] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    fs::write(
+        root.join("target/vitrifi-classpath.txt"),
+        "local.jar:missing.jar",
+    )
+    .unwrap();
+    for file in ["java", "javac", "mvn", "mvnw", ".git/hooks/pre-commit"] {
+        let path = root.join(file);
+        fs::write(&path, "#!/bin/sh\ntouch ran\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_vitrifi"))
+        .current_dir(&root)
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env_remove("JAVA_HOME")
+        .env_remove("VITRIFI_JAVA")
+        .env("VITRIFI_JAVA_ANALYZER", "local.jar")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["workflow_count"], 1);
+    assert_eq!(result["target_count"], 1);
+    assert_eq!(result["java"]["classpath"]["missing"], 1);
+    assert_eq!(result["java"]["analyzer_present"], true);
+    assert_eq!(result["java"]["maven_available"], true);
+    assert!(result["next"].as_str().unwrap().contains("workflow lint"));
+    assert!(!root.join("ran").exists());
+    assert_eq!(
+        cli(&root, &["scan"], 0)["workflows"],
+        json!(["A.workflow.vitrifi"])
+    );
+}

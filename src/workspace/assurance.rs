@@ -242,7 +242,7 @@ impl Workspace {
             }));
         }
         self.limitations.insert("Ownership is inferred from declarations and syntax, not people, runtime wiring or exclusive responsibility. Effect bounds are not observed effects.".into());
-        self.limitations.insert("No host code, checks, javac analysis, conformance or proof replay run here. Local check records are unsigned, scoped to exercised checks and nonignored workspace inputs; Java dependency freshness requires evidence --java.".into());
+        self.limitations.insert("No host code, tests, javac analysis or conformance run here. The ladder checks existing records and may replay abstract workflow laws. Local check records are unsigned, scoped to exercised checks and nonignored workspace inputs; Java dependency freshness requires evidence --java.".into());
         self.status = if !self.diagnostics.is_empty()
             || self.claims.iter().any(|c| c["status"] == "failed")
             || self

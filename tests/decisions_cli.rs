@@ -25,15 +25,17 @@ fn write(dir: &Path, name: &str, data: &Value) {
     .unwrap();
 }
 
-fn run(dir: &Path, args: &[&str], success: bool) -> Value {
+fn cli(dir: &Path) -> Command {
     let root = dir.canonicalize().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_vitrifi"))
-        .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
-        .args(["--json", "--root"])
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_vitrifi"));
+    cli.env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
+        .arg("--root")
+        .arg(root);
+    cli
+}
+
+fn run(dir: &Path, args: &[&str], success: bool) -> Value {
+    let output = cli(dir).arg("--json").args(args).output().unwrap();
     assert_eq!(output.status.success(), success, "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
 }
@@ -99,7 +101,8 @@ fn validates_replacement_chains_and_detects_cycles() {
     let mut new = record("New");
     new["supersedes"] = json!(["Old"]);
     write(root, "new", &new);
-    run(root, &["decisions"], true);
+    let history = run(root, &["why", "Old"], true);
+    assert_eq!(history["decisions"][0]["superseded_by"], "New");
     old["supersedes"] = json!(["New"]);
     new["status"] = json!("superseded");
     write(root, "new", &new);
@@ -120,4 +123,101 @@ fn ordinary_lint_reports_invalid_decisions_before_target_discovery() {
         .as_str()
         .unwrap()
         .contains("checkout/bad.decision.vitrifi"));
+}
+
+fn scoped_record() -> Value {
+    json!({
+        "id":"ADR-17", "title":"Keep previews read-only", "status":"accepted",
+        "why":"Previews may be retried", "decision":"Read without reserving",
+        "consequences":"Prices can change",
+        "scope":{"feature":"Checkout", "paths":["./cart.py"], "symbols":["Cart.preview"]},
+        "assumptions":[{"statement":"Prices are estimates", "revisit_when":"Prices are guaranteed"}],
+        "tradeoffs":[{"benefit":"No inventory lock", "cost":"Item can sell out"}],
+        "evidence":[{"path":"../test_cart.py", "description":"Retry regression", "anchor":"def test_retry("}]
+    })
+}
+
+#[test]
+fn why_finds_scoped_decisions_and_resolves_evidence_without_extending_scope() {
+    let dir = fixture();
+    let root = dir.path();
+    write(root, "preview", &scoped_record());
+    fs::write(
+        root.join("test_cart.py"),
+        "# Retry\n\ndef test_retry():\n    raise AssertionError()\n",
+    )
+    .unwrap();
+    for query in [
+        "Checkout",
+        "checkout/cart.py",
+        "Cart.preview",
+        "test_cart.py",
+    ] {
+        let report = run(root, &["why", query], true);
+        let item = &report["decisions"][0];
+        assert_eq!(item["paths"], json!(["checkout/cart.py"]));
+        assert_eq!(item["scope"]["paths"], item["paths"]);
+        assert_eq!(item["feature"], "Checkout");
+        assert_eq!(item["evidence"][0]["line"], 3);
+        assert_eq!(item["evidence"][0]["path"], "test_cart.py");
+    }
+    let output = cli(root).args(["why", "ADR-17"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "Revisit when: Prices are guaranteed",
+        "Cost: Item can sell out",
+        "test_cart.py:3 — Retry regression",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn lint_catches_stale_or_ambiguous_evidence_and_invalid_scope() {
+    let dir = fixture();
+    let root = dir.path();
+    write(root, "preview", &scoped_record());
+    for (text, expected) in [
+        (None, "not found"),
+        (Some("def test_renamed():"), "stale evidence"),
+        (
+            Some("def test_retry():\n    def test_retry():"),
+            "ambiguous evidence",
+        ),
+    ] {
+        if let Some(text) = text {
+            fs::write(root.join("test_cart.py"), text).unwrap();
+        }
+        let result = run(root, &["lint"], false);
+        let error = &result["diagnostics"][0];
+        assert_eq!(error["code"], "INVALID_DECISION");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains(expected) && message.contains("test_cart.py"),
+            "{message}"
+        );
+    }
+    for (pointer, value, expected) in [
+        ("/scope", json!({}), "scope"),
+        ("/scope/paths", json!(["missing.py"]), "missing.py"),
+        (
+            "/evidence/0",
+            json!({"path":"cart.py", "description":"Retry", "line":99}),
+            "unknown field",
+        ),
+        ("/scope/paths", json!(["cart.py", "./cart.py"]), "duplicate"),
+        ("/evidence/0/path", json!("../../outside"), "escapes"),
+        ("/assumptions/0/revisit_when", json!(" "), "revisit_when"),
+        ("/tradeoffs/0/cost", json!(" "), "cost"),
+    ] {
+        let mut item = scoped_record();
+        *item.pointer_mut(pointer).unwrap() = value;
+        write(root, "preview", &item);
+        let result = run(root, &["why", "Checkout"], false);
+        assert!(
+            result["error"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+    }
 }

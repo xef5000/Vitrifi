@@ -67,12 +67,43 @@ JSON changes carry the file path, declaration, change kind, and before/after
 values. Comments, source positions, declaration order, and set-like effect or
 permission ordering are ignored; parameter order, command arguments and
 workflow statement order are preserved. Syntax unsupported by the current
-parser stops comparison. Review commands return 0 on a successful comparison,
-even when changes exist. These structural comparisons neither analyze host
-behavior nor replace a textual review of the lock and specs.
+parser stops comparison. Review uses target syntax, not local conformance lint,
+so even removal of the last `cover` is visible. Run lint separately.
 
-`review_hints` flags added effects, dependencies and boundary permissions,
-removed policies and requirement links, and changes to a check's executable
-or working directory. These are review prompts, not a complete permission
-ordering. A rename or newly declared feature can add a hint, and a changed
-binding or a wider glob can change behavior without one.
+```sh
+vitrifi diff --base origin/main --fail-on widening --json
+vitrifi diff --base origin/main --fail-on breaking
+vitrifi diff --base origin/main --fail-on any
+```
+
+Without `--fail-on`, a successful comparison returns 0. A matching gate returns
+**3** after printing the same report; invalid input returns 2. `widening` and
+`breaking` match independently, not as thresholds. `any` includes narrowing
+and editorial changes, but not ignored formatting. Neither comparison nor
+failure updates the approved inventory.
+
+Each change has a primary `severity`, with precedence as follows:
+
+- **widening**: added effects, calls, dependencies, imports, exported access,
+  boundary permissions or target members; removed policies, requirement links,
+  rejection guarantees, check or target coverage, or boundary paths. Removing
+  a guarded declaration can remove enforcement even if its effect list was
+  empty. Check execution changes and longer timeouts also require review.
+- **breaking**: lost exports, removed operations, leaves, resources or types,
+  changed parameter lists, return types, feature identity, bindings, or
+  resource kinds and mappings.
+- **narrowing**: revoked permissions, additional restrictions or coverage,
+  and shorter check timeouts.
+- **editorial**: remaining changes, including purpose and decision text.
+
+JSON `review_hints` carry the field, direction and severity. The diff's
+`severities` lists every applicable category, including when a single operation
+both drops an authorization requirement and changes signature. Top-level
+`severity` is the primary category, or `null` for no changes.
+
+These are structural review prompts, not proof of authorization or runtime
+behavior. Replaced requirements, host bindings, resource kinds or mappings and workflow
+statements are conservatively treated as possible widening: a new guard might
+be weaker. Set comparisons use declared values, not glob containment, alias
+resolution or reachability. Moving or renaming a declaration may therefore
+trigger both gates. Review textual changes and keep the separate pin gate.

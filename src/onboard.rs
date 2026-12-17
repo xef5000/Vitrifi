@@ -1,4 +1,5 @@
 //! Brownfield inventory and opt-in local setup. Never execute repository code.
+mod doctor;
 mod install;
 
 use serde_json::{json, Value};
@@ -143,7 +144,19 @@ pub fn run(
         "scan" | "doctor" | "draft" => {
             let path = scope(root, entry)?;
             let found = inventory(root, &path)?;
-            let next = if found.sources.is_empty() {
+            let workflows: Vec<_> = found
+                .specs
+                .iter()
+                .filter(|p| p.ends_with(".workflow.vitrifi"))
+                .collect();
+            let targets: Vec<_> = found
+                .specs
+                .iter()
+                .filter(|p| p.ends_with(".target.vitrifi"))
+                .collect();
+            let next = if !workflows.is_empty() {
+                "Run vitrifi workflow lint, then vitrifi workflow check with trusted Java inputs."
+            } else if found.sources.is_empty() {
                 "Check supported extensions with vitrifi languages."
             } else if found.specs.is_empty() {
                 "Choose a small directory and run vitrifi draft DIR."
@@ -158,24 +171,12 @@ pub fn run(
                         "source_count": found.sources.len(),
                         "files": found.sources,
                         "specs": found.specs,
+                        "workflows": workflows,
+                        "targets": targets,
                         "next": next
                     })
                 }
-                _ => {
-                    let git = root.join(".git");
-                    let hook = git.is_dir() && install::exists(root, Path::new(install::HOOK))?;
-                    json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "git_root": git.exists(),
-                        "agent_skill_present": install::exists(root, Path::new(install::SKILL))?,
-                        "default_pre_commit_present": hook,
-                        "lock_present": install::exists(root, Path::new("vitrifi.lock"))?,
-                        "languages": found.languages,
-                        "source_count": found.sources.len(),
-                        "spec_count": found.specs.len(),
-                        "next": next
-                    })
-                }
+                _ => doctor::inspect(root, &found, workflows.len(), targets.len(), next)?,
             }
         }
         _ => return Err(format!("Unknown onboarding command: {command}")),
@@ -220,33 +221,74 @@ pub fn skill(root: &Path, entry: Option<&Path>, dry_run: bool, json: bool) -> Re
         }
         return Ok(0);
     }
-    let state = install::skill_state(root)?;
+    manage(root, action, false, dry_run, json)
+}
+
+pub fn hook(root: &Path, entry: Option<&Path>, dry_run: bool, json: bool) -> Result<u8, String> {
+    let Some(action @ ("list" | "install" | "uninstall")) = entry.and_then(Path::to_str) else {
+        return Err("Usage: vitrifi hook list|install|uninstall [--dry-run]".into());
+    };
+    manage(root, action, true, dry_run, json)
+}
+
+fn manage(root: &Path, action: &str, hook: bool, dry_run: bool, json: bool) -> Result<u8, String> {
+    let (name, key, path, content, state) = if hook {
+        (
+            "pre-commit",
+            "hooks",
+            install::HOOK,
+            install::SCRIPT,
+            install::hook_state(root),
+        )
+    } else {
+        (
+            "vitrifi",
+            "skills",
+            install::SKILL,
+            install::CONTENT,
+            install::skill_state(root),
+        )
+    };
+    let mut reason = None;
+    let state = match state {
+        Err(error) if hook && action == "list" => {
+            reason = Some(error);
+            "unavailable"
+        }
+        other => other?,
+    };
     let status = match (action, state) {
         ("install", "absent") if dry_run => "would install",
         ("install", "absent") => {
-            install::create(root, Path::new(SKILL), CONTENT, false)?;
+            install::create(root, Path::new(path), content, hook)?;
             "installed"
         }
-        ("uninstall", "modified") => return Err(format!("Refusing to remove modified {SKILL}")),
-        ("uninstall", "installed") if dry_run => "would uninstall",
-        ("uninstall", "installed") => {
-            std::fs::remove_file(root.join(SKILL))
-                .map_err(|e| format!("Cannot remove {SKILL}: {e}"))?;
+        ("uninstall", "modified") => return Err(format!("Refusing to remove modified {path}")),
+        ("uninstall", "installed" | "not executable") if dry_run => "would uninstall",
+        ("uninstall", "installed" | "not executable") => {
+            std::fs::remove_file(root.join(path))
+                .map_err(|e| format!("Cannot remove {path}: {e}"))?;
             "uninstalled"
         }
         ("install", "modified") => "preserved modified file",
         _ => state,
     };
     if json {
-        let item = json!({"name":"vitrifi", "path":SKILL, "status":status});
         let result = if action == "list" {
-            json!({"skills":[item]})
+            let mut item = json!({"name":name, "path":path, "status":status});
+            if let Some(message) = reason {
+                item["reason"] = json!(message);
+            }
+            json!({(key):[item]})
         } else {
-            json!({"action":action,"dry_run":dry_run,"status":status,"path":SKILL})
+            json!({"action":action,"dry_run":dry_run,"status":status,"path":path})
         };
         println!("{result}");
     } else {
-        println!("vitrifi: {status} ({SKILL})");
+        println!("{name}: {status} ({path})");
+        if let Some(message) = reason {
+            println!("{}", message.escape_debug());
+        }
     }
     Ok(0)
 }

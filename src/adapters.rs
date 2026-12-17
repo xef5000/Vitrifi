@@ -1,5 +1,11 @@
 //! Syntactic adapters for file-scoped architecture targets. No host code runs.
+pub(crate) mod cpp;
+mod go;
+pub(crate) mod managed;
+mod python;
+mod rust;
 mod signature;
+mod typescript;
 pub use signature::signature;
 
 use crate::{
@@ -13,6 +19,44 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+#[derive(Default)]
+struct Index<'a> {
+    trees: BTreeMap<&'a str, tree_sitter::Tree>,
+    python: BTreeMap<&'a str, python::Module>,
+    scripts: BTreeMap<&'a str, typescript::Module<'a>>,
+}
+
+struct Resolve<'a> {
+    index: &'a Index<'a>,
+    resolver: &'a host::ImportResolver,
+    file: &'a HostFile,
+    symbol: &'a HostSymbol,
+    call: &'a str,
+    point: tree_sitter::Point,
+    source: &'a str,
+    sources: &'a SourceFiles,
+    files: &'a [HostFile],
+    imports: &'a BTreeSet<String>,
+    ids: &'a BTreeSet<String>,
+}
+
+impl Resolve<'_> {
+    fn candidates(&self) -> BTreeSet<String> {
+        let resolved = match self.file.language.as_str() {
+            "python" => python::resolve(self),
+            "typescript" | "javascript" => typescript::resolve(self),
+            "go" => go::resolve(self),
+            "rust" => rust::resolve(self),
+            "c" | "cpp" => cpp::resolve(self),
+            "csharp" | "kotlin" => managed::resolve(self),
+            _ => None,
+        };
+        resolved.unwrap_or_else(|| {
+            candidates(self.file, self.symbol, self.call, self.imports, self.ids)
+        })
+    }
+}
 
 pub fn is_native(targets: &[TargetFeature]) -> bool {
     targets.iter().any(|t| t.language != "java")
@@ -115,10 +159,34 @@ pub fn analyze(
 }
 
 fn native_facts(sources: &SourceFiles, targets: &[TargetFeature]) -> SourceAnalysis {
+    let mut index = Index::default();
     let files: Vec<_> = sources
         .iter()
         .filter(|(p, _)| p.as_str() != "go.mod")
-        .map(|(p, s)| host::analyze(p, s))
+        .map(|(p, s)| {
+            let mut parsed = None;
+            let file = host::analyze_with_tree(p, s, &mut parsed);
+            if let Some(tree) = parsed {
+                match file.language.as_str() {
+                    "python" => {
+                        if let Some(module) = python::parse(&tree, s) {
+                            index.python.insert(p, module);
+                        }
+                    }
+                    "javascript" | "typescript" => {
+                        index
+                            .scripts
+                            .insert(p, typescript::Module::read(tree.root_node(), s));
+                        index.trees.insert(p, tree);
+                    }
+                    "go" | "rust" | "csharp" | "kotlin" | "c" | "cpp" => {
+                        index.trees.insert(p, tree);
+                    }
+                    _ => (),
+                }
+            }
+            file
+        })
         .collect();
     let mut resolver = host::ImportResolver::new(&files);
     if let Some(manifest) = sources.get("go.mod") {
@@ -149,7 +217,10 @@ fn native_facts(sources: &SourceFiles, targets: &[TargetFeature]) -> SourceAnaly
         } else {
             &file.language
         };
-        let effects = effects::analyze(grammar, &sources[&file.path]);
+        let effects: BTreeMap<_, _> = effects::analyze(grammar, &sources[&file.path])
+            .into_iter()
+            .map(|e| ((e.line, e.column), e))
+            .collect();
         facts.diagnostics.extend(file.diagnostics.clone());
         let mut class = SourceClass {
             name: file.path.clone(),
@@ -183,42 +254,75 @@ fn native_facts(sources: &SourceFiles, targets: &[TargetFeature]) -> SourceAnaly
                 direct_effects: vec![],
                 policies: vec![],
             };
-            let mut modeled = BTreeSet::new();
-            for effect in effects.iter().filter(|e| {
-                (symbol.line..=symbol.end_line).contains(&e.line)
-                    && (symbol.calls.contains(&e.call) || e.call.ends_with('!'))
-            }) {
-                modeled.insert(&effect.call);
-                let known = effect
-                    .resource
-                    .as_ref()
-                    .filter(|_| !effect.operation.ends_with(".unknown"));
-                if let Some(resource) = known {
-                    operation.direct_effects.push(ResourceEffect {
-                        action: effect.operation.clone(),
-                        resource: resource.clone(),
+            // Match by the AST call position, not by an enclosing line range:
+            // nested and same-line declarations can use the same API.
+            for (call, &(line, column)) in symbol.calls.iter().zip(&symbol.call_sites) {
+                let ctx = Resolve {
+                    index: &index,
+                    resolver: &resolver,
+                    file,
+                    symbol,
+                    call,
+                    point: tree_sitter::Point::new(line - 1, column - 1),
+                    source: &sources[&file.path],
+                    sources,
+                    files: &files,
+                    imports: &imports,
+                    ids: &ids,
+                };
+                let site = effects.get(&(line, column));
+                // Chained calls start at the same byte. Only the actual modeled
+                // callee is intrinsic, not an arbitrary outer call on its result.
+                let effect = site.filter(|e| {
+                    e.call == *call || call.strip_prefix("await ") == Some(e.call.as_str())
+                });
+                if let Some(effect) = effect {
+                    let known = effect
+                        .resource
+                        .as_ref()
+                        .filter(|_| !effect.operation.ends_with(".unknown"));
+                    if let Some(resource) = known {
+                        operation.direct_effects.push(ResourceEffect {
+                            action: effect.operation.clone(),
+                            resource: resource.clone(),
+                        });
+                    }
+                    operation.calls.push(SourceCall {
+                        expression: effect.call.clone(),
+                        line: effect.line,
+                        column,
+                        target: None,
+                        source_owner: None,
+                        resolution: if known.is_some() {
+                            CallResolution::Intrinsic
+                        } else {
+                            CallResolution::Unknown
+                        },
+                        reason: format!(
+                            "Syntactic {} site; requires a known operation and literal resource",
+                            effect.operation
+                        ),
                     });
                 }
-                operation.calls.push(SourceCall {
-                    expression: effect.call.clone(),
-                    line: effect.line,
-                    column: 1,
-                    target: None,
-                    source_owner: None,
-                    resolution: if known.is_some() {
-                        CallResolution::Intrinsic
-                    } else {
-                        CallResolution::Unknown
-                    },
-                    reason: format!(
-                        "Syntactic {} site; requires a known operation and literal resource",
-                        effect.operation
-                    ),
-                });
-            }
-            for call in &symbol.calls {
-                let candidates = candidates(file, symbol, call, &imports, &ids);
-                if modeled.contains(call) && candidates.is_empty() {
+                let candidates = ctx.candidates();
+                let kotlin_file_constructor = file.language == "kotlin"
+                    && site.is_some_and(|e| {
+                        e.call
+                            .strip_prefix(call)
+                            .is_some_and(|s| s.starts_with('('))
+                            && e.operation.starts_with("fs.")
+                    });
+                let shadowed = effect.is_some()
+                    && !call.contains('.')
+                    && match file.language.as_str() {
+                        "python" => python::shadowed_builtin(&ctx),
+                        "javascript" | "typescript" => typescript::shadowed_builtin(&ctx),
+                        _ => false,
+                    };
+                if !shadowed
+                    && (effect.is_some() || kotlin_file_constructor)
+                    && candidates.is_empty()
+                {
                     continue;
                 }
                 let (resolution, target, reason) = if candidates.len() == 1 {
@@ -236,8 +340,8 @@ fn native_facts(sources: &SourceFiles, targets: &[TargetFeature]) -> SourceAnaly
                 };
                 operation.calls.push(SourceCall {
                     expression: call.clone(),
-                    line: symbol.line,
-                    column: 1,
+                    line,
+                    column,
                     target,
                     source_owner: None,
                     resolution,

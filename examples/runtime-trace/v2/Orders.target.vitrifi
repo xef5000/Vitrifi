@@ -1,0 +1,11 @@
+target feature Orders {
+  purpose "Reject invalid quantities before attempting writes";
+  cover python "orders.py";
+  resource Orders table "orders";
+  boundary App python ["orders.py"];
+  operation submit(db: "Connection", quantity: "int", attempt: "Callable") -> "None" {
+    bind python "orders.py::submit";
+    effects [db.write Orders]; dependencies [];
+    no_effect_on_rejection [db.write Orders];
+  }
+}

@@ -28,6 +28,58 @@ pub struct Decision {
     alternatives: Vec<String>,
     #[serde(default)]
     supersedes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<Scope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assumptions: Vec<Assumption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tradeoffs: Vec<Tradeoff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evidence: Vec<Evidence>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    feature: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    symbols: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Assumption {
+    statement: String,
+    revisit_when: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Tradeoff {
+    benefit: String,
+    cost: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Evidence {
+    path: String,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
+}
+
+fn normalize_path(module: &str, file: &str) -> Result<String, String> {
+    if file.trim().is_empty() || file.contains('\\') {
+        return Err(format!("Invalid decision path: {file:?}"));
+    }
+    compiler::relative_path(module, file)
 }
 
 pub fn parse(path: &str, source: &str) -> Result<Decision, Diagnostic> {
@@ -81,14 +133,70 @@ pub fn parse(path: &str, source: &str) -> Result<Decision, Diagnostic> {
             return Err(invalid(format!("{key} cannot be blank")));
         }
     }
+    for file in &mut record.paths {
+        *file = normalize_path(path, file).map_err(invalid)?;
+    }
+    // Keep the flat fields available to workspace and diagnostic consumers.
+    if let Some(scope) = &mut record.scope {
+        if scope.feature.is_none() && scope.paths.is_empty() && scope.symbols.is_empty() {
+            return Err(invalid(
+                "scope must specify a feature, paths or symbols".into(),
+            ));
+        }
+        if let Some(feature) = &scope.feature {
+            if record.feature.is_some() {
+                return Err(invalid(
+                    "Specify feature only once, inside or outside scope".into(),
+                ));
+            }
+            record.feature = Some(feature.clone());
+        }
+        for file in &mut scope.paths {
+            *file = normalize_path(path, file).map_err(invalid)?;
+        }
+        record.paths.extend_from_slice(&scope.paths);
+        record.symbols.extend_from_slice(&scope.symbols);
+    }
     if record.feature.as_ref().is_some_and(|f| f.trim().is_empty()) {
         return Err(invalid("feature cannot be blank".into()));
     }
-    for file in &mut record.paths {
-        if file.trim().is_empty() || file.contains('\\') {
-            return Err(invalid(format!("Invalid decision path: {file:?}")));
+    let mut statements = BTreeSet::new();
+    for item in &record.assumptions {
+        if item.statement.trim().is_empty()
+            || item.revisit_when.trim().is_empty()
+            || !statements.insert(&item.statement)
+        {
+            return Err(invalid(
+                "assumptions require a unique nonblank statement and nonblank revisit_when".into(),
+            ));
         }
-        *file = compiler::relative_path(path, file).map_err(invalid)?;
+    }
+    let mut pairs = BTreeSet::new();
+    for item in &record.tradeoffs {
+        if item.benefit.trim().is_empty()
+            || item.cost.trim().is_empty()
+            || !pairs.insert((&item.benefit, &item.cost))
+        {
+            return Err(invalid(
+                "tradeoffs require unique nonblank benefit and cost pairs".into(),
+            ));
+        }
+    }
+    let mut links = BTreeSet::new();
+    for link in &mut record.evidence {
+        link.path = normalize_path(path, &link.path).map_err(invalid)?;
+        if link.description.trim().is_empty()
+            || link
+                .anchor
+                .as_ref()
+                .is_some_and(|a| a.trim().is_empty() || a.contains(['\r', '\n']))
+            || !links.insert((&link.path, &link.anchor))
+        {
+            return Err(invalid(format!(
+                "Invalid or duplicate evidence for {}: expected a description and optional single-line anchor",
+                link.path
+            )));
+        }
     }
     for (key, values) in [
         ("paths", &record.paths),
@@ -115,7 +223,9 @@ pub fn parse(path: &str, source: &str) -> Result<Decision, Diagnostic> {
     Ok(record)
 }
 
-fn validate_history(records: &BTreeMap<String, Decision>) -> Result<(), String> {
+fn validate_history(
+    records: &BTreeMap<String, Decision>,
+) -> Result<BTreeMap<String, String>, String> {
     let mut replacements = BTreeMap::new();
     for record in records.values() {
         for id in &record.supersedes {
@@ -128,7 +238,7 @@ fn validate_history(records: &BTreeMap<String, Decision>) -> Result<(), String> 
                     old.path, record.id
                 ));
             }
-            if let Some(other) = replacements.insert(id, &record.id) {
+            if let Some(other) = replacements.insert(id.clone(), record.id.clone()) {
                 return Err(format!(
                     "{}: both {other} and {} supersede {id}",
                     record.path, record.id
@@ -154,18 +264,18 @@ fn validate_history(records: &BTreeMap<String, Decision>) -> Result<(), String> 
                     current.path, current.id
                 )
             })?;
-            current = &records[*next];
+            current = &records[next];
         }
         checked.extend(chain);
     }
-    Ok(())
+    Ok(replacements)
 }
 
 fn load(root: &Path) -> Result<Vec<Decision>, String> {
     let files: BTreeSet<_> = compiler::repository_files(root)?.into_iter().collect();
     let mut records = BTreeMap::<String, Decision>::new();
     for path in files.iter().filter(|p| p.ends_with(".decision.vitrifi")) {
-        let record = parse(path, &compiler::read_inside(root, path)?).map_err(|e| {
+        let mut record = parse(path, &compiler::read_inside(root, path)?).map_err(|e| {
             format!(
                 "{path}:{}:{}: {}",
                 e.location.line, e.location.column, e.message
@@ -184,9 +294,41 @@ fn load(root: &Path) -> Result<Vec<Decision>, String> {
                 ));
             }
         }
+        for link in &mut record.evidence {
+            if !files.contains(&link.path) {
+                return Err(format!(
+                    "{path}: evidence file {} not found in repository; update the evidence path",
+                    link.path
+                ));
+            }
+            if let Some(anchor) = &link.anchor {
+                let text = compiler::read_inside(root, &link.path)
+                    .map_err(|e| format!("{path}: evidence: {e}"))?;
+                let mut matches = text
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| line.contains(anchor));
+                let Some((index, _)) = matches.next() else {
+                    return Err(format!(
+                        "{path}: stale evidence: {anchor:?} not found in {}; update the anchor",
+                        link.path
+                    ));
+                };
+                if matches.next().is_some() {
+                    return Err(format!(
+                        "{path}: ambiguous evidence: {anchor:?} in {}; choose a unique line",
+                        link.path
+                    ));
+                }
+                link.line = Some(index + 1);
+            }
+        }
         records.insert(record.id.clone(), record);
     }
-    validate_history(&records)?;
+    let mut replacements = validate_history(&records)?;
+    for record in records.values_mut() {
+        record.superseded_by = replacements.remove(&record.id);
+    }
     Ok(records.into_values().collect())
 }
 
@@ -221,10 +363,13 @@ pub fn run(root: &Path, entry: Option<&Path>, json: bool) -> Result<u8, String> 
                     || d.feature.as_deref() == Some(query)
                     || d.paths.iter().any(|p| p == path)
                     || d.symbols.iter().any(|s| s == query)
+                    || d.evidence.iter().any(|e| e.path == path)
             });
         }
         if records.is_empty() {
-            return Err(format!("No matching architecture decision: {query}"));
+            return Err(format!(
+                "No matching architecture decision: {query}. List available IDs and links with `vitrifi decisions`."
+            ));
         }
     }
     if json {
@@ -241,6 +386,22 @@ pub fn run(root: &Path, entry: Option<&Path>, json: bool) -> Result<u8, String> 
                 "  Why: {}\n  Decision: {}\n  Consequences: {}",
                 d.context, d.decision, d.consequences
             );
+            for a in d.assumptions {
+                println!(
+                    "  Assumption: {}\n    Revisit when: {}",
+                    a.statement, a.revisit_when
+                );
+            }
+            for t in d.tradeoffs {
+                println!("  Benefit: {}\n    Cost: {}", t.benefit, t.cost);
+            }
+            for e in d.evidence {
+                let line = e.line.map(|n| format!(":{n}")).unwrap_or_default();
+                println!("  Evidence: {}{} — {}", e.path, line, e.description);
+            }
+            if let Some(id) = d.superseded_by {
+                println!("  Superseded by: {id} (see `vitrifi why {id}`)");
+            }
             for (label, items) in [
                 ("Alternatives", d.alternatives),
                 ("Paths", d.paths),

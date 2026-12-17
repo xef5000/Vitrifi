@@ -1,5 +1,6 @@
 //! Syntactic evidence from a bounded catalog, not resolved runtime call targets.
 mod sql;
+pub use sql::classify_sql;
 
 use serde::Serialize;
 use tree_sitter::{Language, Node, Parser};
@@ -7,6 +8,7 @@ use tree_sitter::{Language, Node, Parser};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Effect {
     pub line: usize,
+    pub column: usize,
     pub operation: String,
     pub resource: Option<String>,
     pub call: String,
@@ -15,6 +17,8 @@ pub struct Effect {
 /// Return matching call sites in source order. No matches is not a purity claim.
 pub fn analyze(language: &str, source: &str) -> Vec<Effect> {
     let grammar: Language = match language {
+        "cpp" | "c" => return crate::adapters::cpp::effects(language, source),
+        "csharp" | "kotlin" => return crate::adapters::managed::effects(language, source),
         "python" => tree_sitter_python::LANGUAGE.into(),
         "javascript" => tree_sitter_javascript::LANGUAGE.into(),
         "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
@@ -152,6 +156,7 @@ fn classify_call(language: &str, source: &str, node: Node) -> Option<Effect> {
     };
     Some(Effect {
         line: node.start_position().row + 1,
+        column: node.start_position().column + 1,
         operation: operation.into(),
         resource,
         call,

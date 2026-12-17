@@ -124,6 +124,8 @@ pub struct HostSymbol {
     pub line: usize,
     pub end_line: usize,
     pub calls: Vec<String>,
+    #[serde(default)]
+    pub call_sites: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

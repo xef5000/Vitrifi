@@ -15,7 +15,109 @@ use vitrifi::{
 #[serde(deny_unknown_fields)]
 struct Trace {
     version: u32,
+    #[serde(default, deserialize_with = "capture")]
+    capture: Option<Capture>,
     invocations: Vec<Invocation>,
+}
+
+// Missing is allowed for legacy captures; explicit null is not.
+fn capture<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Capture>, D::Error> {
+    Capture::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Capture {
+    state: State,
+    targets: Vec<Input>,
+    sources: Vec<Input>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Complete,
+    Incomplete,
+    Failed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    path: String,
+    sha256: String,
+}
+
+fn manifest(inputs: &[Input]) -> Result<BTreeMap<&str, &str>, String> {
+    let mut files = BTreeMap::new();
+    for input in inputs {
+        let path = input.path.as_str();
+        if path.contains(['\\', ':', '\0'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || input.sha256.len() != 64
+            || !input
+                .sha256
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || files.insert(path, input.sha256.as_str()).is_some()
+        {
+            return Err(format!("Invalid or duplicate trace identity: {path}"));
+        }
+    }
+    Ok(files)
+}
+
+fn check_identity(
+    root: &Path,
+    set: &targets::TargetSet,
+    capture: &Capture,
+    gaps: &mut Vec<String>,
+    stale: &mut Vec<String>,
+) -> Result<(), String> {
+    let targets = manifest(&capture.targets)?;
+    let sources = manifest(&capture.sources)?;
+    let mut expected_sources = BTreeSet::new();
+    for feature in &set.features {
+        if feature.language == "java" {
+            gaps.push(format!(
+                "{}: Java class-to-file identity unsupported",
+                feature.name
+            ));
+        } else {
+            expected_sources.extend(feature.covers.iter().map(String::as_str));
+        }
+    }
+    for (path, digest) in &set.inputs {
+        match targets.get(path.as_str()) {
+            None => gaps.push(format!("Missing target identity: {path}")),
+            Some(hash) if *hash != digest => stale.push(format!("Target changed: {path}")),
+            _ => (),
+        }
+    }
+    for path in targets.keys() {
+        if !set.inputs.contains_key(*path) {
+            stale.push(format!("Unselected target: {path}"));
+        }
+    }
+    // Only read paths declared by the selected targets, never arbitrary producer paths.
+    for path in &expected_sources {
+        let Some(hash) = sources.get(path) else {
+            gaps.push(format!("Missing source identity: {path}"));
+            continue;
+        };
+        if !root.join(path).is_file()
+            || !compiler::read_inside(root, path)
+                .is_ok_and(|text| compiler::hash_bytes(text.as_bytes()) == *hash)
+        {
+            stale.push(format!("Source changed or unavailable: {path}"));
+        }
+    }
+    for path in sources.keys() {
+        if !expected_sources.contains(path) {
+            stale.push(format!("Unselected source: {path}"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -75,8 +177,11 @@ pub fn run(
         .map_err(|_| "Trace must be inside --root")?;
     let source = compiler::read_inside(root, &compiler::slash(relative))?;
     let trace: Trace = serde_json::from_str(&source).map_err(|e| format!("Invalid trace: {e}"))?;
-    if trace.version != 1 {
-        return Err(format!("Unsupported trace version {}", trace.version));
+    match (trace.version, &trace.capture) {
+        (1, None) | (2, Some(_)) => (),
+        (1, _) => return Err("Version 1 does not allow capture metadata".into()),
+        (2, _) => return Err("Version 2 requires capture metadata".into()),
+        _ => return Err(format!("Unsupported trace version {}", trace.version)),
     }
     let set = targets::load(root, targets)?;
     if let Some(d) = set.diagnostics.first() {
@@ -96,6 +201,15 @@ pub fn run(
     }
     let mut violations = Vec::new();
     let mut gaps = Vec::new();
+    let mut stale = Vec::new();
+    if let Some(capture) = &trace.capture {
+        check_identity(root, &set, capture, &mut gaps, &mut stale)?;
+        match capture.state {
+            State::Failed => violations.push("Producer reported capture failure".into()),
+            State::Incomplete => gaps.push("Producer reported incomplete capture".into()),
+            State::Complete => (),
+        }
+    }
     if trace.invocations.is_empty() {
         gaps.push("Trace contains no invocations".into());
     }
@@ -149,18 +263,27 @@ pub fn run(
     }
     let status = if !violations.is_empty() {
         "failed"
+    } else if !stale.is_empty() {
+        "stale"
     } else if !gaps.is_empty() {
         "incomplete"
     } else {
         "observed"
     };
-    let scope = "Untrusted observations only; instrumentation, source identity and unobserved paths are not verified. Not proof or trusted evidence.";
+    let scope = if trace.version == 1 {
+        "Untrusted observations only; legacy trace without source or target identity. Not proof or trusted evidence."
+    } else {
+        "Untrusted observations only; file digests do not attest execution, instrumentation or unobserved paths. Not proof or trusted evidence."
+    };
     if json {
         println!(
             "{}",
             json!({
                 "status": status,
                 "scope": scope,
+                "version": trace.version,
+                "capture_state": trace.capture.as_ref().map(|c| &c.state),
+                "stale": stale,
                 "trusted": false,
                 "target_revision": set.revision,
                 "trace_digest": compiler::hash_bytes(source.as_bytes()),
@@ -174,7 +297,7 @@ pub fn run(
             "Trace {status}: {} invocation(s). {scope}",
             trace.invocations.len()
         );
-        for message in violations.iter().chain(&gaps) {
+        for message in violations.iter().chain(&stale).chain(&gaps) {
             println!("- {message}");
         }
     }

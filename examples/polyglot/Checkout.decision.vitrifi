@@ -2,9 +2,31 @@
   "id": "checkout.read-only",
   "title": "Keep order previews read-only",
   "status": "accepted",
-  "feature": "Checkout",
-  "paths": ["Checkout.target.vitrifi", "checkout.py", "store.py"],
+  "scope": {
+    "feature": "Checkout",
+    "paths": ["Checkout.target.vitrifi", "checkout.py", "store.py"],
+    "symbols": ["checkout.py::preview"]
+  },
   "context": "The browser retries previews and customers can refresh the page.",
   "decision": "Read orders during preview; defer writes to an explicit submission.",
-  "consequences": "Submission must revalidate the order before writing."
+  "consequences": "Submission must revalidate the order before writing.",
+  "assumptions": [
+    {
+      "statement": "A preview is not a reservation.",
+      "revisit_when": "The UI starts promising a guaranteed price or availability."
+    }
+  ],
+  "tradeoffs": [
+    {
+      "benefit": "Retries cannot create duplicate reservations.",
+      "cost": "An order may change between preview and submission."
+    }
+  ],
+  "evidence": [
+    {
+      "path": "Checkout.target.vitrifi",
+      "anchor": "forbid [db.write Orders]",
+      "description": "The preview contract explicitly forbids order writes."
+    }
+  ]
 }
