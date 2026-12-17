@@ -236,3 +236,57 @@
   selectConcept("feature");
   document.body.classList.add("js-ready");
 })();
+
+// The three states are excerpts from the checkout fixture, never live checks.
+(() => {
+  const list = document.getElementById('review-tabs');
+  const tabs = Array.from(list.querySelectorAll('button'));
+  const panels = tabs.map(tab => document.getElementById(tab.getAttribute('aria-controls')));
+  function select(index) {
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(index === i));
+      tab.tabIndex = index === i ? 0 : -1;
+      panels[i].hidden = index !== i;
+    });
+  }
+  list.setAttribute('role', 'tablist');
+  tabs.forEach((tab, index) => {
+    tab.setAttribute('role', 'tab');
+    panels[index].setAttribute('role', 'tabpanel');
+    panels[index].setAttribute('aria-labelledby', tab.id);
+    panels[index].tabIndex = 0;
+    tab.addEventListener('click', () => select(index));
+    tab.addEventListener('keydown', event => {
+      const next = {
+        ArrowRight: (index + 1) % tabs.length,
+        ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        Home: 0, End: tabs.length - 1
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      select(next);
+      tabs[next].focus();
+    });
+  });
+  select(0);
+  list.hidden = false;
+
+  const picker = document.getElementById('capture-picker');
+  const note = document.getElementById('capture-note');
+  const snapshots = {
+    clean: ['declared · missing', 'All six requirements are declared. Four link to Behavior, but there’s no recorded result yet.'],
+    verified: ['executed · passed', note.textContent],
+    edited: ['declared · stale', 'A comment changed repository.py. The four linked results are stale, not failed. Verify again in a trusted checkout. The other two still lack a check.']
+  };
+  const linked = document.querySelectorAll('.claim-list dd[data-linked]');
+  function showCapture() {
+    const state = picker.querySelector('input:checked').value;
+    const [status, summary] = snapshots[state];
+    linked.forEach(cell => { cell.textContent = status; });
+    document.querySelector('.claim-list').dataset.capture = state;
+    note.textContent = summary;
+  }
+  picker.addEventListener('change', showCapture);
+  showCapture();
+  picker.hidden = false;
+})();
